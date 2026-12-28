@@ -453,49 +453,43 @@ uninstall_domain() {
     confirm "The setup for $NAME was successfully deleted."
 }
 
-main() {
-    case $1 in
-        -h | --help | help)
-            display_help
-            exit 0
-            ;;
-        -v | --version | version)
-            display_wdt_version
-            exit 0
-            ;;
-        i | install)
-            # readonly INSTALL_DOMAIN='true'
-            ;;
-        u | uninstall)
-            readonly UNINSTALL_DOMAIN='true'
-            ;;
-        *)
-            display_help
-            exit 0
-            ;;
-    esac
+read_domain() {
+    local LC_ALL=C
+    local label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
 
-    # this is essential for everything and is a 2 step process
-    install_fnm
-
-    read -rp "Enter domain name: " NAME
+    read -rp "Enter domain name: " NAME || error "Unexpected end of input."
     assert_non_empty "$NAME" "Domain name is required."
 
-    if [[ "$UNINSTALL_DOMAIN" == "true" ]]; then
-        read -rp "Are you sure you want to uninstall $NAME? [y/N]: " -n 1 response
-        case "$response" in
-            [yY]) echo && uninstall_domain && exit 0 ;;                # force newline
-            "") echo "Uninstall cancelled. Aborting." && exit 1 ;;     # pressed enter so no need to force newline
-            *) echo -e "\nUninstall cancelled. Aborting." && exit 1 ;; # force newline
-        esac
+    NAME=${NAME%.}
+    NAME=${NAME,,}
+    if [[ ${#NAME} -gt 253 || ! $NAME =~ ^$label(\.$label)*$ ]]; then
+        error "Domain name must be a valid DNS hostname."
+    fi
+}
+
+read_port() {
+    local LC_ALL=C
+
+    read -rp "Enter port: " PORT || error "Unexpected end of input."
+    assert_non_empty "$PORT" "Port is required."
+    if [[ ! $PORT =~ ^[0-9]+$ ]]; then
+        error "Port must be a decimal number from 1 to 65535."
     fi
 
-    read -rp "Enter port: " PORT
-    assert_non_empty "$PORT" "Port is required."
+    # Strip leading zeros and bound the length before Bash arithmetic.
+    PORT=${PORT#"${PORT%%[!0]*}"}
+    if [[ -z $PORT || ${#PORT} -gt 5 ]] || ((PORT > 65535)); then
+        error "Port must be a decimal number from 1 to 65535."
+    fi
+}
+
+run_install() {
+    read_domain
+    read_port
 
     ENABLE_SSL='false'
     local ssl_response
-    read -rp "Setup SSL? [y/N]: " -n 1 ssl_response
+    read -rp "Setup SSL? [y/N]: " -n 1 ssl_response || error "Unexpected end of input."
     case "$ssl_response" in
         [yY]) readonly ENABLE_SSL='true' && echo ;; # force newline
         "") ;;                                      # pressed enter so no need to force newline
@@ -503,14 +497,15 @@ main() {
     esac
 
     if [[ "$ENABLE_SSL" == "true" ]]; then
-        read -rp "Enter email for SSL: " EMAIL
+        read -rp "Enter email for SSL: " EMAIL || error "Unexpected end of input."
         assert_non_empty "$EMAIL" "Email is required for SSL certificate for registration and recovery contact."
     fi
 
     SSL_CRONJOB='false'
     if [[ "$ENABLE_SSL" == "true" ]]; then
         local ssl_cronjob_response
-        read -rp "Setup cron job to automatically renew SSL certificate? [y/N]: " -n 1 ssl_cronjob_response
+        read -rp "Setup cron job to automatically renew SSL certificate? [y/N]: " -n 1 ssl_cronjob_response ||
+            error "Unexpected end of input."
         case "$ssl_cronjob_response" in
             [yY]) readonly SSL_CRONJOB='true' && echo ;; # force newline
             "") ;;                                       # pressed enter so no need to force newline
@@ -518,7 +513,42 @@ main() {
         esac
     fi
 
+    install_fnm
     install_domain
+}
+
+run_uninstall() {
+    read_domain
+
+    local response
+    read -rp "Are you sure you want to uninstall $NAME? [y/N]: " -n 1 response ||
+        error "Unexpected end of input."
+    if [[ -n $response ]]; then
+        echo
+    fi
+    if [[ $response != [yY] ]]; then
+        echo "Uninstall cancelled. Aborting."
+        return 1
+    fi
+
+    uninstall_domain
+}
+
+main() {
+    case $1 in
+        -v | --version | version)
+            display_wdt_version
+            ;;
+        i | install)
+            run_install
+            ;;
+        u | uninstall)
+            run_uninstall
+            ;;
+        -h | --help | help | *)
+            display_help
+            ;;
+    esac
 }
 
 main "$@"
