@@ -64,23 +64,21 @@ require_sudo_for() {
     # Check if the user will be prompted for sudo credentials
     if ! sudo -n true &> /dev/null; then
         if [[ "$SUDO_PROMPTED" == "false" ]]; then
-            wdt_pprint "Please enter your password to install $1."
+            wdt_pprint "Please enter your password for $1."
             SUDO_PROMPTED='true'
         fi
         if ! sudo -v; then
-            error "Failed to obtain superuser privileges. Exiting."
+            error "Failed to obtain superuser privileges for $1."
         fi
     fi
 }
 
-apt_install_needed() {
-    if ! command -v "$1" > /dev/null; then
-        require_sudo_for "$1"
-        # accept optional $2 for custom source of invocation
-        echo_inline "${2:-$1}" "Installing $1..."
-        sudo apt-get install -y "$1" &> /dev/null
-        confirm "Done"
-    fi
+apt_install() {
+    local package=$1
+    require_sudo_for "installing $package"
+    pprint "${2:-$package}" "Installing $package..."
+    sudo apt-get install -y "$package" || error "Failed to install package $package with apt-get."
+    confirm "Installed $package."
 }
 
 display_help() {
@@ -113,16 +111,16 @@ install_fnm() {
         return 0
     fi
 
-    apt_install_needed "curl" "nodejs"
-    apt_install_needed "unzip" "nodejs"
+    command -v curl > /dev/null || apt_install curl nodejs
+    command -v unzip > /dev/null || apt_install unzip nodejs
 
-    echo_inline "nodejs" "Installing fnm, nodejs version manager..."
-    curl -fsSL https://fnm.vercel.app/install | bash &> /dev/null
-    confirm "Done"
-
-    confirm "In order to apply the changes, open a new terminal or source your shell config."
-    confirm "After that launch WDT again."
-    exit 0
+    local installer
+    pprint "nodejs" "Installing fnm, the Node.js version manager..."
+    installer=$(curl -fsSL https://fnm.vercel.app/install) ||
+        error "Failed to download the fnm installer from https://fnm.vercel.app/install."
+    bash <<< "$installer" || error "The fnm installer failed."
+    confirm "Installed fnm."
+    error "Website setup is incomplete. Open a new terminal or source your shell config, then run WDT again."
 }
 
 #######################################
@@ -135,9 +133,9 @@ install_fnm() {
 install_nodejs() {
     already_installed "node" "NodeJS is already installed" && return 0
 
-    echo_inline "nodejs" "Installing NodeJS LTS..."
-    fnm install --lts &> /dev/null
-    confirm "Done"
+    pprint "nodejs" "Installing Node.js LTS..."
+    fnm install --lts || error "Failed to install Node.js LTS with fnm."
+    confirm "Installed Node.js LTS."
 }
 
 #######################################
@@ -155,16 +153,17 @@ install_pm2() {
 # Install ExpressJS for current project
 #######################################
 install_expressjs() {
-    if [ ! -f ./package.json ]; then
-        echo_inline "npm" "Initializing npm and installing ExpressJS..."
-        npm init -y > /dev/null
-        npm install express &> /dev/null
-        confirm "Done"
-    elif [ ! -d ./node_modules/express ]; then
-        echo_inline "npm" "Installing ExpressJS..."
-        npm install express &> /dev/null
-        confirm "Done"
+    if [ -f ./package.json ] && [ -d ./node_modules/express ]; then
+        return 0
     fi
+    if [ ! -f ./package.json ]; then
+        pprint "npm" "Initializing package.json..."
+        npm init -y || error "Failed to initialize package.json with npm."
+        confirm "Initialized package.json."
+    fi
+    pprint "npm" "Installing Express..."
+    npm install express || error "Failed to install Express with npm."
+    confirm "Installed Express."
 }
 
 #######################################
@@ -195,9 +194,9 @@ app.listen(port, () => {
 })
 "
 
-    echo_inline "server" "Creating app.js to serve the directory \"$directory\" to localhost:$PORT..."
-    echo -e "$app_js_content" > app.js
-    confirm "Done"
+    pprint "server" "Creating app.js to serve the directory \"$directory\" to localhost:$PORT..."
+    printf '%s\n' "$app_js_content" > app.js || error "Failed to write app.js in $PWD."
+    confirm "Created app.js."
 
     # TODO: Since I want to server the public dir, maybe I should consider copying files there?
     # Or ask to make directory=cwd?
@@ -249,10 +248,7 @@ configure_ufw() {
 install_nginx() {
     already_installed "nginx" "Nginx is already installed" && return 0
 
-    require_sudo_for "nginx"
-    echo_inline "nginx" "Installing Nginx..."
-    sudo apt-get install -y nginx &> /dev/null
-    confirm "Done"
+    apt_install nginx
 }
 
 readonly NGINX_DIR=/etc/nginx
@@ -374,10 +370,12 @@ check_nginx_site() {
 #   PORT
 #######################################
 nginx_create_server_block_files() {
-    require_sudo_for "nginx server configuration file for $NAME"
+    require_sudo_for "configuring Nginx for $NAME"
 
     # create new server block configuration file
-    pprint "nginx" "Creating /etc/nginx/sites-available/$NAME with configuration to redirect to port $PORT..."
+    local available="$NGINX_DIR/sites-available/$NAME"
+    local enabled="$NGINX_DIR/sites-enabled/$NAME"
+    pprint "nginx" "Writing $available to proxy requests to port $PORT..."
     # credit: https://pm2.keymetrics.io/docs/tutorials/pm2-nginx-production-setup
     local nginx_sites_available_file_data="# WDT managed site: $NAME
 
@@ -409,23 +407,29 @@ server {
 }
 "
     check_nginx_site install
-    printf '%s\n' "$nginx_sites_available_file_data" | sudo tee "$NGINX_DIR/sites-available/$NAME" > /dev/null ||
-        error "Cannot write Nginx site $NAME."
+    sudo tee "$available" > /dev/null <<< "$nginx_sites_available_file_data" ||
+        error "Cannot write Nginx site $available."
+    confirm "Wrote $available."
 
     # create a symlink to sites-enabled
-    if [[ ! -L "$NGINX_DIR/sites-enabled/$NAME" ]]; then
-        pprint "nginx" "Adding a symlink from $NGINX_DIR/sites-enabled/$NAME to $NGINX_DIR/sites-available/$NAME..."
-        sudo ln -sT -- "$NGINX_DIR/sites-available/$NAME" "$NGINX_DIR/sites-enabled/$NAME" ||
-            error "Cannot enable Nginx site $NAME."
+    if [[ ! -L "$enabled" ]]; then
+        sudo ln -sT -- "$available" "$enabled" || error "Cannot create Nginx symlink $enabled."
+        confirm "Created $enabled."
     fi
 
     # uncomment one line in order to avoid a possible hash bucket memory problem that can arise from adding additional server names
-    sudo sed -i "s|# server_names_hash_bucket_size 64;|server_names_hash_bucket_size 64;|g" "$NGINX_DIR/nginx.conf"
+    sudo sed -i "s|# server_names_hash_bucket_size 64;|server_names_hash_bucket_size 64;|g" "$NGINX_DIR/nginx.conf" ||
+        error "Cannot configure server_names_hash_bucket_size in $NGINX_DIR/nginx.conf."
 
-    # restart nginx for changes to take effect
-    echo_inline "nginx" "Restarting nginx..."
-    sudo systemctl reload nginx
-    confirm "Done"
+    reload_nginx
+    confirm "Configured Nginx for HTTP on $NAME."
+}
+
+reload_nginx() {
+    pprint "nginx" "Reloading Nginx..."
+    sudo systemctl reload nginx ||
+        error "Failed to reload Nginx for $NAME. The Nginx files changed on disk. Check 'sudo nginx -t' and 'sudo systemctl status nginx'."
+    confirm "Reloaded Nginx."
 }
 
 #######################################
@@ -437,49 +441,68 @@ server {
 setup_ssl_with_nginx() {
     # Install certbot with nginx extension
     if ! command -v certbot > /dev/null; then
-        require_sudo_for "certbot"
-        echo_inline "certbot" "Installing Certbot from Let's Encrypt..."
-        sudo apt-get install -y certbot &> /dev/null
-        sudo apt-get install -y python3-certbot-nginx &> /dev/null
-        confirm "Done"
+        apt_install certbot
+        apt_install python3-certbot-nginx certbot
     elif [ ! -d /usr/lib/python3/dist-packages/certbot_nginx ]; then
         # NOTE: this hardcoded path is only tested in Ubuntu
-        require_sudo_for "certbot-nginx plugin"
-        echo_inline "certbot" "Installing the nginx plugin for certbot..."
-        sudo apt-get install -y python3-certbot-nginx &> /dev/null
-        confirm "Done"
+        apt_install python3-certbot-nginx certbot
     else
         pprint "certbot" "Certbot with nginx plugin is already installed"
     fi
 
     # Enable SSL
-    require_sudo_for "ssl certificate"
+    require_sudo_for "configuring HTTPS for $NAME"
     pprint "certbot" "Installing the certificate for $NAME..."
     # NOTE: this will fail if there are no valid DNS records of the domain
-    sudo certbot --nginx -d "$NAME" -d "www.$NAME" --email "$EMAIL" --agree-tos --no-eff-email --redirect &> /dev/null
-    confirm "Done"
+    sudo certbot --nginx -d "$NAME" -d "www.$NAME" --email "$EMAIL" --agree-tos --no-eff-email --redirect ||
+        error "Certbot failed to configure HTTPS for $NAME."
+    confirm "Configured HTTPS for $NAME."
 }
 
-#######################################
-# Create Server Block Files for a domain
-#######################################
-create_certbot_cronjob() {
-    apt_install_needed "cron" "crontab"
-
-    local tmpfile=$(mktemp)
-    crontab -u "$(whoami)" -l > "$tmpfile" 2> /dev/null
-    if grep -qF "certbot renew --quiet" "$tmpfile"; then
-        rm -f "$tmpfile"
-        pprint "crontab" "The cron job for certbot to renew the certificate already exists"
-    else
-        echo_inline "crontab" "Creating a cron job for certbot to renew the certificate..."
-        # at 5:00 AM every day
-        echo "0 5 * * * /usr/bin/certbot renew --quiet" >> "$tmpfile"
-        crontab -u "$(whoami)" "$tmpfile"
-        rm -f "$tmpfile"
-        confirm "Done"
+# Scope the cleanup trap to the temporary crontab snapshot.
+update_certbot_cronjob() (
+    local action=$1 current_user cron_user tmpfile diagnostic
+    local -a cron_command=(crontab)
+    current_user=$(whoami) || error "Cannot determine the current crontab user."
+    cron_user=${2:-$current_user}
+    if [[ $cron_user != "$current_user" ]]; then
+        cron_command+=(-u "$cron_user")
     fi
-}
+
+    tmpfile=$(mktemp) || error "Cannot create a temporary file for $cron_user's crontab."
+    trap 'rm -f -- "$tmpfile"' EXIT
+
+    # Debian cron reports a missing crontab on stderr and exits with status 1.
+    # Keep stderr out of the snapshot and only accept that specific failure.
+    local status=0
+    diagnostic=$(LC_ALL=C "${cron_command[@]}" -l 2>&1 > "$tmpfile") || status=$?
+    if ((status != 0)) && [[ $status != 1 || $diagnostic != "no crontab for $cron_user" || -s $tmpfile ]]; then
+        [[ -z $diagnostic ]] || printf '%s\n' "$diagnostic" >&2
+        error "Cannot list the crontab for $cron_user."
+    elif ((status == 0)) && [[ -n $diagnostic ]]; then
+        printf '%s\n' "$diagnostic" >&2
+    fi
+
+    status=0
+    grep -F "certbot renew --quiet" "$tmpfile" > /dev/null || status=$?
+    ((status <= 1)) || error "Cannot check the temporary crontab for $cron_user."
+    if [[ $action == install && $status == 1 ]]; then
+        printf '%s\n' "0 5 * * * /usr/bin/certbot renew --quiet" >> "$tmpfile" ||
+            error "Cannot add the Certbot renewal job to the temporary crontab."
+        "${cron_command[@]}" "$tmpfile" || error "Cannot install the Certbot renewal job for $cron_user."
+        confirm "Installed the Certbot renewal job for $cron_user."
+    elif [[ $action == uninstall && $status == 0 ]]; then
+        sed -i "/certbot renew --quiet/d" "$tmpfile" ||
+            error "Cannot remove the Certbot renewal job from the temporary crontab."
+        "${cron_command[@]}" "$tmpfile" || error "Cannot remove the Certbot renewal job for $cron_user."
+        confirm "Removed the Certbot renewal job for $cron_user."
+    elif [[ $action == install ]]; then
+        pprint "crontab" "The Certbot renewal job already exists for $cron_user."
+    fi
+
+    trap - EXIT
+    rm -f -- "$tmpfile" || error "Cannot remove temporary crontab file $tmpfile."
+)
 
 #######################################
 # Install domain
@@ -507,7 +530,8 @@ install_domain() {
     if [[ "$ENABLE_SSL" == "true" ]]; then
         setup_ssl_with_nginx
         if [[ "$SSL_CRONJOB" == "true" ]]; then
-            create_certbot_cronjob
+            command -v crontab > /dev/null || apt_install cron crontab
+            update_certbot_cronjob install || exit 1
         fi
     fi
 
@@ -525,44 +549,42 @@ uninstall_domain() {
 
     # nginx
     check_nginx_site uninstall
-    echo_inline "nginx" "Deleting $NGINX_DIR/sites-available/$NAME... "
-    sudo rm -f -- "$NGINX_DIR/sites-available/$NAME" || error "Cannot remove Nginx site $NAME."
-    confirm "Done"
+    require_sudo_for "removing the Nginx site for $NAME"
+    local available="$NGINX_DIR/sites-available/$NAME"
+    local enabled="$NGINX_DIR/sites-enabled/$NAME"
+    sudo rm -f -- "$available" || error "Cannot remove Nginx site $available."
+    confirm "Removed $available."
     # -L check if there is a symlink, no matter broken or not
-    if [ -L "$NGINX_DIR/sites-enabled/$NAME" ]; then
-        echo_inline "nginx" "Deleting the symlink $NGINX_DIR/sites-enabled/$NAME... "
-        sudo rm -f -- "$NGINX_DIR/sites-enabled/$NAME" || error "Cannot remove Nginx symlink for $NAME."
-        confirm "Done"
+    if [ -L "$enabled" ]; then
+        sudo rm -f -- "$enabled" || error "Cannot remove Nginx symlink $enabled."
+        confirm "Removed $enabled."
     fi
-    sudo systemctl reload nginx
+    reload_nginx
 
     # ssl certificate
-    # WARN: don't run this for fun
-    if [[ $(sudo certbot certificates 2> /dev/null) == *"$NAME"* ]]; then
-        echo_inline "certbot" "Deleting the SSL certificate for $NAME..."
-        sudo certbot delete --cert-name "$NAME" &> /dev/null
-        confirm "Done"
+    if command -v certbot > /dev/null; then
+        local certificates
+        if ! certificates=$(sudo certbot certificates); then
+            [[ -z $certificates ]] || printf '%s\n' "$certificates" >&2
+            error "Cannot list Certbot certificates to check for $NAME."
+        fi
+        if [[ $certificates == *"$NAME"* ]]; then
+            pprint "certbot" "Deleting the SSL certificate for $NAME..."
+            sudo certbot delete --cert-name "$NAME" || error "Certbot failed to delete the certificate for $NAME."
+            confirm "Deleted the certificate for $NAME."
+        fi
     fi
 
     # cron job
     # TODO: fix the case when there are other domains who need this job
-    # delete the cron job if it exists
-    # if there is no crontab, this will not error out
-    # NOTE: this can help fix where in docker first created cron job deletes the
-    # big info comment from the crontab
-    # FIX: logname is empty in docker, but is the only reliable thing
-    # when running the script in sudo
-    # NOTE: this check will fail without sudo
-    if [[ -f /var/spool/cron/crontabs/$(logname) ]]; then
-        local tmpfile=$(mktemp)
-        crontab -u "$(logname)" -l > "$tmpfile"
-        if grep -qF "certbot renew --quiet" "$tmpfile"; then
-            echo_inline "crontab" "Deleting the cron job for certbot to renew the certificate..."
-            sed -i "/certbot renew --quiet/d" "$tmpfile"
-            crontab -u "$(logname)" "$tmpfile"
-            confirm "Done"
+    local cron_spool=/var/spool/cron/crontabs
+    if [[ -d $cron_spool && -x $cron_spool ]]; then
+        local login_user
+        login_user=$(logname) ||
+            error "Cannot determine the login user for Certbot renewal cleanup. Check the crontab manually."
+        if [[ -f $cron_spool/$login_user ]]; then
+            update_certbot_cronjob uninstall "$login_user" || exit 1
         fi
-        rm -f "$tmpfile"
     fi
 
     confirm "The setup for $NAME was successfully deleted."
