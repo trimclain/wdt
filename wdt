@@ -37,7 +37,7 @@ confirm() {
 }
 
 error() {
-    printf "${RED}ERROR:$RESET %b\n" "$1" >&2 # use %b instead of %s to enable colors
+    printf "${RED}ERROR:$RESET %s\n" "$1" >&2
     exit 1
 }
 
@@ -255,6 +255,118 @@ install_nginx() {
     confirm "Done"
 }
 
+readonly NGINX_DIR=/etc/nginx
+
+# Scan literal server_name arguments, including quoted names and multiline
+# directives. Comments and arguments of other directives are ignored.
+nginx_has_duplicate_name() {
+    LC_ALL=C awk -v domain="$NAME" '
+        function finish_token(    name) {
+            if (!have_token) return
+            if (!directive_seen) {
+                server_name = token == "server_name"
+                directive_seen = 1
+            } else if (server_name) {
+                name = tolower(token)
+                sub(/\.$/, "", name)
+                sub(/^\./, "", name)
+                if (name == domain || name == "www." domain) duplicate = 1
+            }
+            token = ""
+            have_token = 0
+        }
+        {
+            line = $0 "\n"
+            for (i = 1; i <= length(line); i++) {
+                ch = substr(line, i, 1)
+                if (escaped) {
+                    if (ch != "\\" && ch != "\"" && ch != "\047") token = token "\\"
+                    token = token ch
+                    escaped = 0
+                } else if (ch == "\\") {
+                    escaped = have_token = 1
+                } else if (quote != "") {
+                    if (ch == quote) quote = ""
+                    else token = token ch
+                } else if (!have_token && (ch == "\"" || ch == "\047")) {
+                    quote = ch
+                    have_token = 1
+                } else if (!have_token && ch == "#") {
+                    break
+                } else if (ch == "{" && substr(token, length(token), 1) == "$") {
+                    token = token ch
+                } else if (ch ~ /[[:space:];{}]/) {
+                    finish_token()
+                    if (ch ~ /[;{}]/) directive_seen = server_name = 0
+                } else {
+                    token = token ch
+                    have_token = 1
+                }
+            }
+        }
+        END {
+            if (duplicate) exit 10
+            if (quote != "") exit 2
+        }
+    ' < "$1"
+}
+
+check_nginx_site() {
+    local action=$1
+    local available="$NGINX_DIR/sites-available/$NAME"
+    local enabled="$NGINX_DIR/sites-enabled/$NAME"
+    local path target links header status
+
+    for path in "${available%/*}" "${enabled%/*}"; do
+        if [[ -L $path || (-e $path && ! -d $path) ]]; then
+            error "Unexpected Nginx site directory at $path."
+        fi
+        if [[ -d $path && (! -r $path || ! -x $path) ]]; then
+            error "Cannot inspect Nginx site directory $path."
+        fi
+    done
+
+    if [[ -L $available || (-e $available && ! -f $available) ]]; then
+        error "Unexpected file type at $available."
+    fi
+    if [[ -L $enabled ]]; then
+        target=$(readlink -- "$enabled") || error "Cannot read Nginx symlink $enabled."
+        if [[ ! -f $available || ($target != "$available" && $target != "../sites-available/$NAME") ]]; then
+            error "Unexpected Nginx symlink at $enabled."
+        fi
+    elif [[ -e $enabled ]]; then
+        error "Expected a WDT symlink at $enabled."
+    fi
+
+    if [[ -f $available ]]; then
+        links=$(stat -c %h -- "$available") || error "Cannot inspect $available."
+        [[ $links == 1 ]] || error "Refusing to change hard-linked site file $available."
+        header=$(head -n 1 -- "$available") || error "Cannot read $available."
+        [[ $header == "# WDT managed site: $NAME" ]] ||
+            error "Refusing to change unmanaged Nginx site $available."
+    elif [[ $action == uninstall ]]; then
+        error "$NAME entry not found."
+    fi
+
+    path="$NGINX_DIR/conf.d"
+    if [[ -d $path && (! -r $path || ! -x $path) ]]; then
+        error "Cannot inspect Nginx configuration directory $path."
+    fi
+    for path in "$NGINX_DIR"/sites-{available,enabled}/* "$NGINX_DIR"/conf.d/*.conf; do
+        [[ $path != "$available" && $path != "$enabled" && -f $path ]] || continue
+        if [[ $path -ef $available ]]; then
+            error "Nginx configuration $path also points to $available."
+        fi
+        status=0
+        nginx_has_duplicate_name "$path" || status=$?
+        case $status in
+            0) ;;
+            10) error "Nginx configuration $path already declares $NAME or www.$NAME." ;;
+            *) error "Cannot inspect Nginx configuration $path." ;;
+        esac
+    done
+}
+
 #######################################
 # Create a Virtual Host Configuration File for given domain
 # Globals:
@@ -267,7 +379,7 @@ nginx_create_server_block_files() {
     # create new server block configuration file
     pprint "nginx" "Creating /etc/nginx/sites-available/$NAME with configuration to redirect to port $PORT..."
     # credit: https://pm2.keymetrics.io/docs/tutorials/pm2-nginx-production-setup
-    local nginx_sites_available_file_data="# Virtual Host configuration for $NAME -- created by wdt
+    local nginx_sites_available_file_data="# WDT managed site: $NAME
 
 upstream ${NAME//./_}_nodejs_upstream {
     server 127.0.0.1:$PORT; # port your app runs on
@@ -296,14 +408,19 @@ server {
     }
 }
 "
-    echo -e "$nginx_sites_available_file_data" | sudo tee "/etc/nginx/sites-available/$NAME" > /dev/null
+    check_nginx_site install
+    printf '%s\n' "$nginx_sites_available_file_data" | sudo tee "$NGINX_DIR/sites-available/$NAME" > /dev/null ||
+        error "Cannot write Nginx site $NAME."
 
     # create a symlink to sites-enabled
-    pprint "nginx" "Adding a symlink from /etc/nginx/sites-enabled/$NAME to /etc/nginx/sites-available/$NAME..."
-    sudo ln -s "/etc/nginx/sites-available/$NAME" /etc/nginx/sites-enabled/
+    if [[ ! -L "$NGINX_DIR/sites-enabled/$NAME" ]]; then
+        pprint "nginx" "Adding a symlink from $NGINX_DIR/sites-enabled/$NAME to $NGINX_DIR/sites-available/$NAME..."
+        sudo ln -sT -- "$NGINX_DIR/sites-available/$NAME" "$NGINX_DIR/sites-enabled/$NAME" ||
+            error "Cannot enable Nginx site $NAME."
+    fi
 
     # uncomment one line in order to avoid a possible hash bucket memory problem that can arise from adding additional server names
-    sudo sed -i "s|# server_names_hash_bucket_size 64;|server_names_hash_bucket_size 64;|g" /etc/nginx/nginx.conf
+    sudo sed -i "s|# server_names_hash_bucket_size 64;|server_names_hash_bucket_size 64;|g" "$NGINX_DIR/nginx.conf"
 
     # restart nginx for changes to take effect
     echo_inline "nginx" "Restarting nginx..."
@@ -407,16 +524,14 @@ uninstall_domain() {
     # wdt_pprint "Uninstalling domain $NAME..."
 
     # nginx
-    if [ ! -f "/etc/nginx/sites-available/$NAME" ]; then
-        error "$NAME entry not found."
-    fi
-    echo_inline "nginx" "Deleting /etc/nginx/sites-available/$NAME... "
-    sudo rm -f "/etc/nginx/sites-available/$NAME"
+    check_nginx_site uninstall
+    echo_inline "nginx" "Deleting $NGINX_DIR/sites-available/$NAME... "
+    sudo rm -f -- "$NGINX_DIR/sites-available/$NAME" || error "Cannot remove Nginx site $NAME."
     confirm "Done"
     # -L check if there is a symlink, no matter broken or not
-    if [ -L "/etc/nginx/sites-enabled/$NAME" ]; then
-        echo_inline "nginx" "Deleting the symlink /etc/nginx/sites-enabled/$NAME... "
-        sudo rm -f "/etc/nginx/sites-enabled/$NAME"
+    if [ -L "$NGINX_DIR/sites-enabled/$NAME" ]; then
+        echo_inline "nginx" "Deleting the symlink $NGINX_DIR/sites-enabled/$NAME... "
+        sudo rm -f -- "$NGINX_DIR/sites-enabled/$NAME" || error "Cannot remove Nginx symlink for $NAME."
         confirm "Done"
     fi
     sudo systemctl reload nginx
@@ -513,6 +628,7 @@ run_install() {
         esac
     fi
 
+    check_nginx_site install
     install_fnm
     install_domain
 }
