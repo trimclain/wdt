@@ -358,6 +358,22 @@ install_nginx() {
 readonly NGINX_DIR=/etc/nginx
 
 #######################################
+# Hold an exclusive lock on the shared Nginx directory while running a command.
+# Globals:
+#   NGINX_DIR is the configuration root.
+# Arguments:
+#   The command and its arguments.
+# Returns:
+#   The command's status, or 1 if the lock cannot be acquired.
+#######################################
+with_nginx_lock() (
+    local lock_fd
+    exec {lock_fd}< "$NGINX_DIR" || error "Cannot open Nginx configuration directory $NGINX_DIR."
+    flock -x "$lock_fd" || error "Cannot lock Nginx configuration directory $NGINX_DIR."
+    "$@"
+)
+
+#######################################
 # Scan literal server_name arguments for the domain or its www alias. Recognize
 # quoted names and multiline directives and ignore other directives.
 # Globals:
@@ -425,7 +441,7 @@ nginx_has_duplicate_name() {
 # Globals:
 #   NAME is the domain. NGINX_DIR is the configuration root.
 # Arguments:
-#   $1 is install or uninstall. Uninstall requires an existing managed site.
+#   $1 is install or uninstall. Uninstall also accepts an exact stale site link.
 # Outputs:
 #   Writes a diagnostic to stderr and exits on a failed check.
 #######################################
@@ -448,8 +464,11 @@ check_nginx_site() {
         error "Unexpected file type at $available."
     fi
     if [[ -L $enabled ]]; then
-        target=$(readlink -- "$enabled") || error "Cannot read Nginx symlink $enabled."
-        if [[ ! -f $available || ($target != "$available" && $target != "../sites-available/$NAME") ]]; then
+        # Preserve trailing newlines so a different target cannot pass this check.
+        target=$(readlink -n -- "$enabled" && printf '.') || error "Cannot read Nginx symlink $enabled."
+        target=${target%.}
+        if [[ ($target != "$available" && $target != "../sites-available/$NAME") ||
+            ($action == install && ! -f $available) ]]; then
             error "Unexpected Nginx symlink at $enabled."
         fi
     elif [[ -e $enabled ]]; then
@@ -462,7 +481,7 @@ check_nginx_site() {
         header=$(head -n 1 -- "$available") || error "Cannot read $available."
         [[ $header == "# WDT managed site: $NAME" ]] ||
             error "Refusing to change unmanaged Nginx site $available."
-    elif [[ $action == uninstall ]]; then
+    elif [[ $action == uninstall && ! -L $enabled ]]; then
         error "$NAME entry not found."
     fi
 
@@ -486,6 +505,137 @@ check_nginx_site() {
 }
 
 #######################################
+# Test the full Nginx configuration and explain server name hash errors.
+# Globals:
+#   NGINX_DIR is the configuration root.
+# Outputs:
+#   Writes Nginx diagnostics and any hash sizing guidance to stderr.
+# Returns:
+#   0 if validation succeeds, 1 otherwise.
+#######################################
+validate_nginx() {
+    local diagnostic status=0
+    diagnostic=$(sudo nginx -t 2>&1) || status=$?
+    [[ -z $diagnostic ]] || printf '%s\n' "$diagnostic" >&2
+    if ((status != 0)); then
+        if [[ $diagnostic == *"could not build server_names_hash"* ]]; then
+            printf 'Review server_names_hash_bucket_size and server_names_hash_max_size in the http block of %s/nginx.conf. Adjust the setting named by Nginx, run sudo nginx -t, then retry WDT.\n' "$NGINX_DIR" >&2
+        fi
+        return 1
+    fi
+}
+
+#######################################
+# Restore a moved or copied Nginx entry, or remove a newly created entry.
+# Arguments:
+#   $1 is the live path. $2 is the backup path, or empty if originally absent.
+# Returns:
+#   0 after restoration, nonzero if the filesystem operation fails.
+#######################################
+restore_nginx_path() {
+    if [[ -n $2 ]]; then
+        sudo mv -fT -- "$2" "$1"
+    else
+        sudo rm -f -- "$1"
+    fi
+}
+
+#######################################
+# Apply and validate a site change while the caller holds the Nginx lock.
+# Globals:
+#   NAME is the site domain. NGINX_DIR is the configuration root.
+# Arguments:
+#   $1 is install or uninstall. $2 is the new site config for install.
+# Outputs:
+#   Writes reload progress, validation diagnostics, and rollback errors.
+# Returns:
+#   0 after successful reload, 1 if the change fails.
+#######################################
+change_nginx_site() (
+    local action=$1
+    local available="$NGINX_DIR/sites-available/$NAME"
+    local enabled="$NGINX_DIR/sites-enabled/$NAME"
+    local available_stage='' enabled_stage='' available_backup='' enabled_backup=''
+    local available_changed=false enabled_changed=false reload_attempted=false
+    local interrupted=false status restored stage
+
+    check_nginx_site "$action"
+
+    trap '
+        status=$?
+        restored=true
+        if ((status != 0)); then
+            if [[ $available_changed == true ]]; then
+                restore_nginx_path "$available" "$available_backup" || restored=false
+            fi
+            if [[ $enabled_changed == true ]]; then
+                restore_nginx_path "$enabled" "$enabled_backup" || restored=false
+            fi
+            if [[ $restored == false ]]; then
+                printf "Nginx rollback failed. Inspect %s and %s for %s and any backups.\n" "${available%/*}" "${enabled%/*}" "$NAME" >&2
+            elif [[ $available_changed == true || $enabled_changed == true ]]; then
+                printf "Restored the previous Nginx site files for %s.\n" "$NAME" >&2
+                if [[ $reload_attempted == true ]] && { ! validate_nginx || ! sudo systemctl reload nginx; }; then
+                    printf "Could not reload the restored Nginx configuration. Check sudo nginx -t and sudo systemctl status nginx.\n" >&2
+                fi
+            fi
+        fi
+        if [[ $restored == true ]]; then
+            for stage in "$available_stage" "$enabled_stage"; do
+                [[ -z $stage ]] || sudo rm -rf -- "$stage" ||
+                    printf "Cannot remove Nginx staging directory %s.\n" "$stage" >&2
+            done
+        fi
+        exit "$status"
+    ' EXIT
+    # Defer interruption until completed filesystem operations are recorded.
+    trap 'interrupted=true' HUP INT TERM
+
+    # Keep temporary entries on the same filesystem as each live path.
+    # Dot directories stay outside Nginx's sites-enabled/* include.
+    if [[ $action == install || -f $available ]]; then
+        available_stage=$(sudo mktemp -d -- "${available%/*}/.wdt.XXXXXXXX") ||
+            error "Cannot create a staging directory for $available."
+    fi
+    if [[ $action == install ]]; then
+        if [[ -f $available ]]; then
+            available_backup="$available_stage/previous"
+            sudo cp -aT -- "$available" "$available_backup" || error "Cannot back up $available."
+            sudo cp -aT -- "$available_backup" "$available_stage/site" || error "Cannot stage $available."
+        fi
+        sudo tee -- "$available_stage/site" > /dev/null <<< "$2" || error "Cannot stage $available."
+        sudo mv -fT -- "$available_stage/site" "$available" || error "Cannot publish $available."
+        available_changed=true
+        if [[ ! -L $enabled ]]; then
+            sudo ln -sT -- "$available" "$enabled" || error "Cannot create Nginx symlink $enabled."
+            enabled_changed=true
+        fi
+    else
+        if [[ -L $enabled ]]; then
+            enabled_stage=$(sudo mktemp -d -- "${enabled%/*}/.wdt.XXXXXXXX") ||
+                error "Cannot create a staging directory for $enabled."
+            enabled_backup="$enabled_stage/previous"
+            sudo mv -T -- "$enabled" "$enabled_backup" || error "Cannot remove Nginx symlink $enabled."
+            enabled_changed=true
+        fi
+        if [[ -f $available ]]; then
+            available_backup="$available_stage/previous"
+            sudo mv -T -- "$available" "$available_backup" || error "Cannot remove Nginx site $available."
+            available_changed=true
+        fi
+    fi
+
+    [[ $interrupted == false ]] || error "Nginx site change interrupted for $NAME."
+    validate_nginx || error "Nginx configuration test failed for $NAME."
+    [[ $interrupted == false ]] || error "Nginx site change interrupted for $NAME."
+    pprint "nginx" "Reloading Nginx..."
+    reload_attempted=true
+    sudo systemctl reload nginx ||
+        error "Failed to reload Nginx for $NAME. Check 'sudo systemctl status nginx'."
+    [[ $interrupted == false ]] || error "Nginx site change interrupted for $NAME."
+)
+
+#######################################
 # Write and enable the managed HTTP proxy site, then reload Nginx.
 # Globals:
 #   NAME is the site domain. NGINX_DIR is the configuration root. PORT is the
@@ -498,7 +648,6 @@ nginx_create_server_block_files() {
 
     # create new server block configuration file
     local available="$NGINX_DIR/sites-available/$NAME"
-    local enabled="$NGINX_DIR/sites-enabled/$NAME"
     pprint "nginx" "Writing $available to proxy requests to port $PORT..."
     # credit: https://pm2.keymetrics.io/docs/tutorials/pm2-nginx-production-setup
     local nginx_sites_available_file_data="# WDT managed site: $NAME
@@ -530,37 +679,8 @@ server {
     }
 }
 "
-    check_nginx_site install
-    sudo tee "$available" > /dev/null <<< "$nginx_sites_available_file_data" ||
-        error "Cannot write Nginx site $available."
-    confirm "Wrote $available."
-
-    # create a symlink to sites-enabled
-    if [[ ! -L "$enabled" ]]; then
-        sudo ln -sT -- "$available" "$enabled" || error "Cannot create Nginx symlink $enabled."
-        confirm "Created $enabled."
-    fi
-
-    # uncomment one line in order to avoid a possible hash bucket memory problem that can arise from adding additional server names
-    sudo sed -i "s|# server_names_hash_bucket_size 64;|server_names_hash_bucket_size 64;|g" "$NGINX_DIR/nginx.conf" ||
-        error "Cannot configure server_names_hash_bucket_size in $NGINX_DIR/nginx.conf."
-
-    reload_nginx
+    change_nginx_site install "$nginx_sites_available_file_data" || exit 1
     confirm "Configured Nginx for HTTP on $NAME."
-}
-
-#######################################
-# Reload Nginx or exit with instructions for diagnosing the failure.
-# Globals:
-#   NAME is the domain shown in reload errors.
-# Outputs:
-#   Writes reload progress to stdout and errors to stderr.
-#######################################
-reload_nginx() {
-    pprint "nginx" "Reloading Nginx..."
-    sudo systemctl reload nginx ||
-        error "Failed to reload Nginx for $NAME. The Nginx files changed on disk. Check 'sudo nginx -t' and 'sudo systemctl status nginx'."
-    confirm "Reloaded Nginx."
 }
 
 #######################################
@@ -590,6 +710,18 @@ setup_ssl_with_nginx() {
     sudo certbot --nginx -d "$NAME" -d "www.$NAME" --email "$EMAIL" --agree-tos --no-eff-email --redirect ||
         error "Certbot failed to configure HTTPS for $NAME."
     confirm "Configured HTTPS for $NAME."
+}
+
+#######################################
+# Configure HTTP and optionally HTTPS while holding the shared Nginx lock.
+# Globals:
+#   ENABLE_SSL controls whether HTTPS is configured.
+#######################################
+configure_nginx_site() {
+    nginx_create_server_block_files
+    if [[ $ENABLE_SSL == true ]]; then
+        setup_ssl_with_nginx
+    fi
 }
 
 #######################################
@@ -669,13 +801,10 @@ install_domain() {
     # configure_ufw
 
     install_nginx
-    nginx_create_server_block_files
-    if [[ "$ENABLE_SSL" == "true" ]]; then
-        setup_ssl_with_nginx
-        if [[ "$SSL_CRONJOB" == "true" ]]; then
-            command -v crontab > /dev/null || apt_install cron crontab
-            update_certbot_cronjob install || exit 1
-        fi
+    with_nginx_lock configure_nginx_site || exit 1
+    if [[ $ENABLE_SSL == true && $SSL_CRONJOB == true ]]; then
+        command -v crontab > /dev/null || apt_install cron crontab
+        update_certbot_cronjob install || exit 1
     fi
 
     confirm "The setup for $NAME is complete."
@@ -685,7 +814,7 @@ install_domain() {
 #######################################
 # Remove the managed Nginx site and run certificate and renewal cleanup.
 # Globals:
-#   NAME is the domain to uninstall. NGINX_DIR is the configuration root.
+#   NAME is the domain to uninstall.
 # Outputs:
 #   Writes completed steps to stdout and errors to stderr.
 #######################################
@@ -693,18 +822,9 @@ uninstall_domain() {
     # wdt_pprint "Uninstalling domain $NAME..."
 
     # nginx
-    check_nginx_site uninstall
     require_sudo_for "removing the Nginx site for $NAME"
-    local available="$NGINX_DIR/sites-available/$NAME"
-    local enabled="$NGINX_DIR/sites-enabled/$NAME"
-    sudo rm -f -- "$available" || error "Cannot remove Nginx site $available."
-    confirm "Removed $available."
-    # -L check if there is a symlink, no matter broken or not
-    if [ -L "$enabled" ]; then
-        sudo rm -f -- "$enabled" || error "Cannot remove Nginx symlink $enabled."
-        confirm "Removed $enabled."
-    fi
-    reload_nginx
+    change_nginx_site uninstall || exit 1
+    confirm "Removed the Nginx site for $NAME."
 
     # ssl certificate
     if command -v certbot > /dev/null; then
@@ -817,7 +937,9 @@ run_install() {
         esac
     fi
 
-    check_nginx_site install
+    if [[ -d $NGINX_DIR ]]; then
+        with_nginx_lock check_nginx_site install || exit 1
+    fi
     install_fnm
     install_domain
 }
@@ -845,7 +967,7 @@ run_uninstall() {
         return 1
     fi
 
-    uninstall_domain
+    with_nginx_lock uninstall_domain
 }
 
 #######################################
