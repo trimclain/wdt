@@ -240,42 +240,62 @@ install_expressjs() {
 }
 
 #######################################
-# Create app.js to serve the public directory if the file is absent.
+# Verify app.js matches the requested port, or create the WDT scaffold.
 # Globals:
-#   PORT is the generated app's port. PWD is the project directory shown in
-#   write errors.
+#   PORT is the generated app's port. PWD is the project directory.
+# Arguments:
+#   $1 is inspect, check, or create. Inspect confirms a custom app for a new
+#   site and prints its checksum or a dash for the WDT scaffold.
+#   $2 is the expected custom app checksum for check and create, if any.
 # Outputs:
 #   Writes progress to stdout and errors to stderr.
 #######################################
-create_appjs() {
-    if [ -f ./app.js ]; then
-        pprint "server" "app.js already exists"
-        return 0
-    fi
-
-    local directory="public"
-    local app_js_content="// app.js for hosting the directory \"$directory\" on port $PORT -- created by wdt
+prepare_appjs() {
+    local mode=$1 expected=${2:--} checksum reply
+    local app_js_content="// app.js for hosting the directory \"public\" on port $PORT -- created by wdt
 const express = require(\"express\")
 const path = require(\"path\")
 
 const app = express()
 const port = $PORT
-const directory = path.join(__dirname, \"$directory\")
+const directory = path.join(__dirname, \"public\")
 
 // express provides a built in way to serve all static files from the directory
 app.use(express.static(directory));
 
 app.listen(port, \"127.0.0.1\", () => {
     console.log(\`Express is listening on port \${port}\`)
-})
-"
+})"
 
-    pprint "server" "Creating app.js to serve the directory \"$directory\" to localhost:$PORT..."
-    printf '%s\n' "$app_js_content" > app.js || error "Failed to write app.js in $PWD."
-    confirm "Created app.js."
-
-    # TODO: Since I want to server the public dir, maybe I should consider copying files there?
-    # Or ask to make directory=cwd?
+    if [[ -e app.js || -L app.js ]]; then
+        [[ -f app.js ]] || error "Cannot use app.js in $PWD. Expected a regular file."
+        if [[ $expected != - ]]; then
+            checksum=$(sha256sum < app.js) || error "Cannot checksum app.js."
+            [[ ${checksum%% *} == "$expected" ]] || error "The confirmed app.js has changed. Review its port before retrying."
+        elif ! cmp -s -- app.js <(printf '%s\n\n' "$app_js_content"); then
+            if [[ $mode != inspect ]] || grep -Fqa -- ' -- created by wdt' app.js; then
+                error "Cannot verify that the existing app.js serves port $PORT. Review the app and use its configured port with a WDT scaffold."
+            fi
+            checksum=$(sha256sum < app.js) || error "Cannot checksum app.js."
+            read -rp "Confirm that your existing app.js serves 127.0.0.1:$PORT [y/N]: " reply ||
+                error "Unexpected end of input. Confirm the app's port to proceed."
+            [[ $reply == [yY] ]] || error "Existing app port confirmation declined."
+            printf '%s\n' "${checksum%% *}"
+            return 0
+        fi
+    elif [[ $expected != - ]]; then
+        error "Cannot find the confirmed app.js for this site."
+    elif [[ $mode == create ]]; then
+        pprint "server" "Creating app.js to serve the directory \"public\" to localhost:$PORT..."
+        (
+            set -o noclobber
+            printf '%s\n\n' "$app_js_content" > app.js
+        ) || error "Failed to write app.js in $PWD."
+        confirm "Created app.js."
+    fi
+    if [[ $mode == inspect ]]; then
+        printf '%s\n' -
+    fi
 }
 
 #######################################
@@ -290,21 +310,24 @@ install_nginx() {
 }
 
 readonly NGINX_DIR=/etc/nginx
+readonly STATE_DIR="$NGINX_DIR/.wdt"
 
 #######################################
 # Hold an exclusive lock on the shared Nginx directory while running a command.
 # Globals:
 #   NGINX_DIR is the configuration root.
 # Arguments:
-#   The command and its arguments.
+#   The command and its arguments. The command receives the lock descriptor
+#   before the supplied arguments.
 # Returns:
 #   The command's status, or 1 if the lock cannot be acquired.
 #######################################
 with_nginx_lock() (
-    local lock_fd
+    local command=$1 lock_fd
+    shift
     exec {lock_fd}< "$NGINX_DIR" || error "Cannot open Nginx configuration directory $NGINX_DIR."
     flock -x "$lock_fd" || error "Cannot lock Nginx configuration directory $NGINX_DIR."
-    "$@"
+    "$command" "$lock_fd" "$@"
 )
 
 #######################################
@@ -375,7 +398,8 @@ nginx_has_duplicate_name() {
 # Globals:
 #   NAME is the domain. NGINX_DIR is the configuration root.
 # Arguments:
-#   $1 is install or uninstall. Uninstall also accepts an exact stale site link.
+#   $1 is install or uninstall. Uninstall accepts an exact stale site link.
+#   Pass cleanup as $2 to allow a missing site when removing its state.
 # Outputs:
 #   Writes a diagnostic to stderr and exits on a failed check.
 #######################################
@@ -416,6 +440,7 @@ check_nginx_site() {
         [[ $header == "# WDT managed site: $NAME" ]] ||
             error "Refusing to change unmanaged Nginx site $available."
     elif [[ $action == uninstall && ! -L $enabled ]]; then
+        [[ ${2:-} == cleanup ]] && return 0
         error "$NAME entry not found."
     fi
 
@@ -475,17 +500,26 @@ restore_nginx_path() {
 }
 
 #######################################
+# Reject an upstream port reserved for a requested Nginx listener.
+# Globals:
+#   PORT is the requested upstream port. ENABLE_SSL selects HTTPS.
+# Outputs:
+#   Writes a diagnostic to stderr and exits if the port is reserved.
+#######################################
+check_reserved_port() {
+    if [[ $PORT == 80 || ($PORT == 443 && $ENABLE_SSL == true) ]]; then
+        error "Port $PORT is reserved for Nginx. Choose another port."
+    fi
+}
+
+#######################################
 # Check whether a new app can listen on the same address Nginx uses.
 # Globals:
-#   PORT is the validated local upstream port. ENABLE_SSL selects HTTPS.
+#   PORT is the validated local upstream port.
 # Outputs:
 #   Writes a diagnostic to stderr and exits if the port cannot be used.
 #######################################
 check_upstream_port() {
-    if [[ $PORT == 80 || ($PORT == 443 && $ENABLE_SSL == true) ]]; then
-        error "Port $PORT is reserved for Nginx. Choose another port."
-    fi
-
     local status=0
     node - "$PORT" << 'JS' || status=$?
 const server = require("net").createServer();
@@ -507,25 +541,102 @@ JS
 }
 
 #######################################
+# Stage a recoverable install record under the Nginx lock.
+# Globals:
+#   NAME and PORT identify the site. STATE_DIR is the install state directory.
+# Arguments:
+#   $1 is http, pending, or https. $2 is activate or issued.
+#   $3 is the confirmed custom app checksum or a dash for the WDT scaffold.
+# Inputs:
+#   Reads the corresponding Nginx config from stdin for its checksum.
+#######################################
+stage_install_state() {
+    local checksum staged="$STATE_DIR/.$NAME"
+    checksum=$(sha256sum) || error "Cannot checksum the Nginx site for $NAME."
+    [[ -d $STATE_DIR ]] || sudo mkdir -p -- "$STATE_DIR" || error "Cannot create $STATE_DIR."
+    sudo rm -f -- "$staged" || error "Cannot clear staged install state for $NAME."
+    sudo tee -- "$staged" > /dev/null <<< "wdt-v1 $PORT $1 ${checksum%% *} $2 $3" ||
+        error "Cannot stage install state for $NAME."
+}
+
+#######################################
+# Publish the staged install record, retaining it if the rename fails.
+# Globals:
+#   NAME identifies the site. STATE_DIR is the install state directory.
+#######################################
+commit_install_state() {
+    sudo mv -fT -- "$STATE_DIR/.$NAME" "$STATE_DIR/$NAME" || error "Cannot record install state for $NAME."
+}
+
+#######################################
+# Verify the existing site matches the recorded install request.
+# Globals:
+#   NAME and PORT identify the site. ENABLE_SSL is the requested HTTPS setting.
+#   STATE_DIR is the install state directory.
+# Arguments:
+#   $1 is the Nginx site file.
+# Outputs:
+#   Writes the phase and the confirmed app checksum or a dash. A staged
+#   record adds -activate or -issued to the phase.
+#######################################
+read_install_state() {
+    local state version port phase recorded purpose app_checksum checksum found=false
+    checksum=$(sha256sum < "$1") || error "Cannot checksum $1."
+    # An interrupted activation can leave both records matching the site.
+    for state in "$STATE_DIR/.$NAME" "$STATE_DIR/$NAME"; do
+        [[ -f $state && ! -L $state ]] || continue
+        found=true
+        if read -r version port phase recorded purpose app_checksum < "$state" && [[ $version == wdt-v1 && $recorded == "${checksum%% *}" ]]; then
+            if [[ $state == "$STATE_DIR/.$NAME" ]]; then
+                [[ $purpose == activate || $purpose == issued ]] || continue
+            fi
+            [[ $port == "$PORT" ]] ||
+                error "The recorded port for $NAME is $port. Changing ports requires a separate deployment update."
+            case "$phase:$ENABLE_SSL" in
+                http:false | pending:true | https:true) ;;
+                http:true | pending:false | https:false)
+                    error "The HTTPS request differs from the install state for $NAME. Changing HTTPS requires a separate deployment update."
+                    ;;
+                *) error "Unknown install state for $NAME. Inspect $state." ;;
+            esac
+            [[ $state == "$STATE_DIR/$NAME" ]] || phase+=-$purpose
+            printf '%s %s\n' "$phase" "${app_checksum:--}"
+            return 0
+        fi
+    done
+    [[ $found == true ]] ||
+        error "No install state for $NAME. WDT cannot reinstall sites created by older versions or sites whose install state is missing."
+    error "The Nginx config for $NAME differs from its install state. Review the site before retrying."
+}
+
+#######################################
 # Apply and validate a site change while the caller holds the Nginx lock.
 # Globals:
 #   NAME is the site domain. NGINX_DIR is the configuration root.
 # Arguments:
-#   $1 is install or uninstall. $2 is the new site config for install.
+#   $1 is install or uninstall. $2 is new site config for install or cleanup
+#   to allow uninstall to finish an interrupted removal.
+#   $3 is the phase to stage before activation, or resume to use staged state.
+#   $4 is the custom app checksum or a dash when staging install state.
 # Outputs:
 #   Writes reload progress, validation diagnostics, and rollback errors.
 # Returns:
 #   0 after successful reload, 1 if the change fails.
 #######################################
 change_nginx_site() (
-    local action=$1
+    local action=$1 new_config='' install_phase=${3:-} app_checksum=${4:--}
     local available="$NGINX_DIR/sites-available/$NAME"
     local enabled="$NGINX_DIR/sites-enabled/$NAME"
     local available_stage='' enabled_stage='' available_backup='' enabled_backup=''
     local available_changed=false enabled_changed=false reload_attempted=false
     local interrupted=false status restored stage
 
-    check_nginx_site "$action"
+    if [[ $action == install ]]; then
+        new_config=${2:-}
+        check_nginx_site install
+    else
+        check_nginx_site uninstall "${2:-}"
+    fi
 
     trap '
         status=$?
@@ -559,19 +670,22 @@ change_nginx_site() (
 
     # Keep temporary entries on the same filesystem as each live path.
     # Dot directories stay outside Nginx's sites-enabled/* include.
-    if [[ $action == install || -f $available ]]; then
+    if [[ -n $new_config || ($action == uninstall && -f $available) ]]; then
         available_stage=$(sudo mktemp -d -- "${available%/*}/.wdt.XXXXXXXX") ||
             error "Cannot create a staging directory for $available."
     fi
     if [[ $action == install ]]; then
-        if [[ -f $available ]]; then
-            available_backup="$available_stage/previous"
-            sudo cp -aT -- "$available" "$available_backup" || error "Cannot back up $available."
-            sudo cp -aT -- "$available_backup" "$available_stage/site" || error "Cannot stage $available."
+        if [[ -n $new_config ]]; then
+            [[ ! -e $available ]] || error "A site file already exists at $available."
+            sudo tee -- "$available_stage/site" > /dev/null <<< "$new_config" || error "Cannot stage $available."
+            stage_install_state "$install_phase" activate "$app_checksum" <<< "$new_config"
+            sudo mv -T -- "$available_stage/site" "$available" || error "Cannot publish $available."
+            available_changed=true
         fi
-        sudo tee -- "$available_stage/site" > /dev/null <<< "$2" || error "Cannot stage $available."
-        sudo mv -fT -- "$available_stage/site" "$available" || error "Cannot publish $available."
-        available_changed=true
+        [[ -f $available ]] || error "Cannot enable missing site $available."
+        if [[ -z $new_config && $install_phase != resume ]]; then
+            stage_install_state "$install_phase" activate "$app_checksum" < "$available"
+        fi
         if [[ ! -L $enabled ]]; then
             sudo ln -sT -- "$available" "$enabled" || error "Cannot create Nginx symlink $enabled."
             enabled_changed=true
@@ -599,6 +713,9 @@ change_nginx_site() (
     sudo systemctl reload nginx ||
         error "Failed to reload Nginx for $NAME. Check 'sudo systemctl status nginx'."
     [[ $interrupted == false ]] || error "Nginx site change interrupted for $NAME."
+    if [[ -n $install_phase ]]; then
+        commit_install_state
+    fi
 )
 
 #######################################
@@ -606,6 +723,8 @@ change_nginx_site() (
 # Globals:
 #   NAME is the site domain. NGINX_DIR is the configuration root. PORT is the
 #   local upstream port.
+# Arguments:
+#   $1 is the custom app checksum or a dash.
 # Outputs:
 #   Writes completed steps to stdout and errors to stderr.
 #######################################
@@ -617,6 +736,7 @@ nginx_create_server_block_files() {
     pprint "nginx" "Writing $available to proxy requests to port $PORT..."
     # credit: https://pm2.keymetrics.io/docs/tutorials/pm2-nginx-production-setup
     local nginx_sites_available_file_data="# WDT managed site: $NAME
+# WDT install state: v1
 
 upstream ${NAME//./_}_nodejs_upstream {
     server 127.0.0.1:$PORT; # port your app runs on
@@ -645,7 +765,9 @@ server {
     }
 }
 "
-    change_nginx_site install "$nginx_sites_available_file_data" || exit 1
+    local phase=http
+    [[ $ENABLE_SSL != true ]] || phase=pending
+    change_nginx_site install "$nginx_sites_available_file_data" "$phase" "$1" || exit 1
     confirm "Configured Nginx for HTTP on $NAME."
 }
 
@@ -679,20 +801,85 @@ setup_ssl_with_nginx() {
 }
 
 #######################################
-# Prepare the app and configure HTTP and optional HTTPS while holding the lock.
+# Reuse or finish configuring the requested site while holding the Nginx lock.
 # Globals:
 #   NAME is the site domain. NGINX_DIR is the configuration root. ENABLE_SSL
 #   controls whether HTTPS is configured.
+# Arguments:
+#   $1 is the Nginx lock descriptor. $2 is the app checksum if already checked.
 #######################################
 configure_nginx_site() {
-    if [[ ! -f $NGINX_DIR/sites-available/$NAME ]]; then
+    local package_lock_fd=$1
+    local available="$NGINX_DIR/sites-available/$NAME" enabled="$NGINX_DIR/sites-enabled/$NAME"
+    local setup_https=$ENABLE_SSL phase='' state site version port record
+    local app_checksum=${2:-}
+
+    check_nginx_site install
+    check_reserved_port
+    [[ ! -L $STATE_DIR && (! -e $STATE_DIR || -d $STATE_DIR) ]] || error "Unexpected install state directory $STATE_DIR."
+    if [[ -f $available ]]; then
+        record=$(read_install_state "$available") || exit 1
+        read -r phase app_checksum <<< "$record"
+        [[ $phase != https* ]] || setup_https=false
+    else
+        for state in "$STATE_DIR"/* "$STATE_DIR"/.*; do
+            site=${state##*/}
+            site=${site#.}
+            [[ -f $state && ! -L $state && -f ${available%/*}/$site ]] || continue
+            if read -r version port _ < "$state" && [[ $version == wdt-v1 && $port == "$PORT" ]] &&
+                [[ $(head -n 1 -- "${available%/*}/$site") == "# WDT managed site: $site" ]]; then
+                error "WDT site $site already uses port $PORT. Choose a separate port for a new hostname."
+            fi
+        done
+    fi
+
+    if [[ -z $app_checksum ]]; then
+        app_checksum=$(prepare_appjs inspect) || exit 1
+    fi
+    prepare_appjs check "$app_checksum"
+    if [[ $phase == https-issued ]]; then
+        require_sudo_for "recording HTTPS setup for $NAME"
+        commit_install_state
+        phase=https
+    fi
+    if [[ -L $enabled && $phase != *-activate && $setup_https == false && -f app.js ]] &&
+        [[ $app_checksum != - || (-f package.json && -d node_modules/express) ]] &&
+        node -e '' > /dev/null 2>&1; then
+        confirm "Retained the existing Nginx site for $NAME."
+        return 0
+    fi
+
+    # Keep the lock here and close the copy inherited by package scripts.
+    (
+        exec {package_lock_fd}<&-
+        install_fnm
+        install_nodejs
+        node -e '' || error "Node.js is unavailable or unusable after setup. Activate Node.js and rerun WDT."
+        if [[ $app_checksum == - ]]; then
+            install_expressjs
+        elif [[ ! -f $available ]]; then
+            node --check app.js || error "The existing app.js failed Node.js syntax validation."
+        fi
+    ) || exit 1
+    install_nginx
+    if [[ ! -f $available || ! -f app.js ]]; then
         check_upstream_port
     fi
-    # TODO: extend to serve non static websites
-    create_appjs
-    nginx_create_server_block_files
-    if [[ $ENABLE_SSL == true ]]; then
+    prepare_appjs create "$app_checksum"
+    if [[ ! -f $available ]]; then
+        nginx_create_server_block_files "$app_checksum"
+    elif [[ $phase == *-activate ]]; then
+        require_sudo_for "finishing Nginx setup for $NAME"
+        change_nginx_site install '' resume || exit 1
+    elif [[ ! -L $enabled ]]; then
+        require_sudo_for "enabling Nginx for $NAME"
+        change_nginx_site install '' "$phase" "$app_checksum" || exit 1
+    fi
+    if [[ $setup_https == true ]]; then
+        require_sudo_for "configuring HTTPS for $NAME"
         setup_ssl_with_nginx
+        stage_install_state https issued "$app_checksum" < "$available"
+        commit_install_state
     fi
 }
 
@@ -750,10 +937,13 @@ install_certbot_cronjob() (
 install_domain() {
     # wdt_pprint "Installing domain $NAME at port $PORT with ssl: $ENABLE_SSL and email: ${EMAIL:-none}, cron: $SSL_CRONJOB"
 
-    install_nodejs
-    install_expressjs
-    install_nginx
-    with_nginx_lock configure_nginx_site || exit 1
+    local app_checksum=''
+    if [[ ! -d $NGINX_DIR ]]; then
+        check_reserved_port
+        app_checksum=$(prepare_appjs inspect) || exit 1
+        install_nginx
+    fi
+    with_nginx_lock configure_nginx_site "$app_checksum" || exit 1
     if [[ $ENABLE_SSL == true && $SSL_CRONJOB == true ]]; then
         command -v crontab > /dev/null || apt_install cron crontab
         install_certbot_cronjob || exit 1
@@ -766,13 +956,30 @@ install_domain() {
 #######################################
 # Remove the managed Nginx site and retain TLS certificates.
 # Globals:
-#   NAME is the domain to uninstall.
+#   NAME is the domain to uninstall. STATE_DIR holds WDT install records.
 # Outputs:
 #   Writes completed steps to stdout and errors to stderr.
 #######################################
 uninstall_domain() {
+    local state version cleanup=''
+    local -a records=()
+    if [[ ! -L $STATE_DIR ]]; then
+        for state in "$STATE_DIR/$NAME" "$STATE_DIR/.$NAME"; do
+            if [[ -f $state && ! -L $state ]] && read -r version _ < "$state" && [[ $version == wdt-v1 ]]; then
+                records+=("$state")
+            fi
+        done
+    fi
+
     require_sudo_for "removing the Nginx site for $NAME"
-    change_nginx_site uninstall || exit 1
+    if ((${#records[@]})); then
+        cleanup=cleanup
+    fi
+    # Missing files alone do not prove that Nginx reloaded after removal.
+    change_nginx_site uninstall "$cleanup" || exit 1
+    for state in "${records[@]}"; do
+        sudo rm -f -- "$state" || error "Cannot remove install state $state."
+    done
     confirm "Removed the Nginx site for $NAME. TLS certificates were retained."
 }
 
@@ -858,10 +1065,6 @@ run_install() {
         esac
     fi
 
-    if [[ -d $NGINX_DIR ]]; then
-        with_nginx_lock check_nginx_site install || exit 1
-    fi
-    install_fnm
     install_domain
 }
 
