@@ -54,6 +54,18 @@ case "$command_name:$*" in
         [[ $# == 2 ]] || unexpected "$@"
         inject_failure
         mkdir -p node_modules/express
+        if [[ -f $WDT_TEST_ROOT/npm-background ]]; then
+            /usr/bin/sleep 15 > /dev/null 2>&1 &
+            printf '%s\n' "$!" > "$WDT_TEST_ROOT/npm-worker"
+        fi
+        ;;
+    'fnm:install --lts' | 'node:--check app.js')
+        [[ $# == 2 ]] || unexpected "$@"
+        inject_failure
+        ;;
+    'node:-e ')
+        [[ $# == 2 ]] || unexpected "$@"
+        [[ ! -f $WDT_TEST_ROOT/broken-node ]]
         ;;
     'node:- '*)
         [[ $# == 2 && $2 =~ ^[0-9]+$ ]] || unexpected "$@"
@@ -74,7 +86,12 @@ case "$command_name:$*" in
         [[ $# == 10 && $1 == --nginx && $2 == -d && $3 =~ ^[a-z0-9.-]+$ && $4 == -d &&
             $5 == "www.$3" && $6 == --email && $7 == owner@example.test &&
             $8 == --agree-tos && $9 == --no-eff-email && ${10} == --redirect ]] || unexpected "$@"
+        observe_site
         inject_failure
+        site="$WDT_TEST_ROOT/nginx/sites-available/$3"
+        awk '{ sub(/^    listen 80;$/, "    listen 443 ssl; # managed by Certbot"); print }' \
+            "$site" > "$WDT_TEST_ROOT/tls-site"
+        cat -- "$WDT_TEST_ROOT/tls-site" > "$site"
         printf '%s\n' "$3" "$5" > "$WDT_TEST_ROOT/certificates/$3"
         ;;
     'crontab:-l')
@@ -88,7 +105,7 @@ case "$command_name:$*" in
         [[ $# == 1 && $(realpath -m -- "$1") == "$WDT_TEST_ROOT/tmp/"* ]] || unexpected "$@"
         cat -- "$1" > "$WDT_TEST_ROOT/crontab"
         ;;
-    'mktemp:-d -- '* | 'cp:-aT -- '* | 'tee:-- '* | 'mv:-fT -- '* | 'mv:-T -- '* | 'ln:-sT -- '* | 'rm:-f -- '* | 'rm:-rf -- '*)
+    'mkdir:-p -- '* | 'mktemp:-d -- '* | 'tee:-- '* | 'mv:-fT -- '* | 'mv:-T -- '* | 'ln:-sT -- '* | 'rm:-f -- '* | 'rm:-rf -- '*)
         # Only forward the filesystem operations used by WDT. Check resolved
         # paths too, so no argument can reach outside the test's Nginx tree.
         args=("$@")
@@ -100,6 +117,10 @@ case "$command_name:$*" in
             [[ $path == "$WDT_TEST_ROOT/nginx/"* && $(realpath -m -- "$path") == "$WDT_TEST_ROOT/nginx/"* ]] ||
                 unexpected "${args[@]}"
         done
+        if [[ ${args[-1]} == "$WDT_TEST_ROOT/nginx/.wdt/$WDT_TEST_SITE" &&
+            (($command_name == mv && ${args[0]} == -fT) || ($command_name == rm && ${args[0]} == -f)) ]]; then
+            inject_failure
+        fi
         exec "/usr/bin/$command_name" "${args[@]}"
         ;;
     *) unexpected "$@" ;;

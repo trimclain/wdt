@@ -46,7 +46,7 @@ run_cli() {
     printf '%s' "$input" > "$root/input"
     rm -f -- "$root/observed/"*
     timeout --kill-after=2s 10s env -i PATH="$root/bin" LC_ALL=C HOME="$root/home" TMPDIR="$root/tmp" \
-        WDT_TEST_ROOT="$root" WDT_TEST_SITE="$site" bash "$suite/wdt" "$command" \
+        WDT_TEST_ROOT="$root" WDT_TEST_SITE="$site" FNM_DIR="$root/fnm" bash "$suite/wdt" "$command" \
         < "$root/input" > "$root/stdout" 2> "$root/stderr" || status=$?
     absent "$root/unexpected"
     [[ $status == "$expected" ]] || fail "$command exited $status, expected $expected"
@@ -142,19 +142,27 @@ failed_commands_and_retry() {
     touch "$root/fail-npm"
     run_cli 1 install "$http_input"
     contains "$root/stderr" 'Failed to initialize package.json'
-    [[ $(cat -- "$root/calls") == 'npm init -y' ]]
+    [[ $(cat -- "$root/calls") == $'node -e \nnpm init -y' ]]
     absent app.js
     absent "$available/$site"
 
     # Hide the Nginx discovery command to exercise package setup.
     rm -- "$root/bin/nginx"
-    touch "$root/fail-apt-get"
+    touch "$root/fail-apt-get" "$root/npm-background"
     run_cli 1 install "$http_input"
     contains "$root/stderr" 'Failed to install package nginx'
     absent "$available/$site"
     absent "$enabled/$site"
     absent app.js
     [[ -d node_modules/express ]]
+
+    # The npm worker must still be running when we try to take the lock.
+    local worker lock_status=0
+    read -r worker < "$root/npm-worker"
+    kill -0 "$worker" || fail 'npm worker exited before the lock check'
+    flock -n "$root/nginx" true || lock_status=$?
+    kill "$worker"
+    ((lock_status == 0)) || fail 'npm worker retained the Nginx lock'
 
     : > "$root/calls"
     run_cli 0 install "$http_input"
@@ -182,11 +190,85 @@ port_conflict_and_retry() {
     contains "$root/stdout" 'run "node app.js"'
 
     cp -- app.js "$root/original-app"
+    cp -- "$available/$site" "$root/original-site"
     touch "$root/busy-port-3001"
+    : > "$root/calls"
     run_cli 0 install "$retry_input"
+    run_cli 1 install "$site"$'\n80\nn'
+    contains "$root/stderr" 'Port 80 is reserved for Nginx'
+    run_cli 1 install "$http_input"
+    contains "$root/stderr" 'recorded port'
+    run_cli 1 install "$other_site"$'\n3001\nn'
+    contains "$root/stderr" 'already uses port 3001'
+    run_cli 1 install "$site"$'\n3001\nyowner@example.test\nn'
+    contains "$root/stderr" 'HTTPS request differs'
+    [[ $(cat -- "$root/calls") == 'node -e ' ]] || fail 'Expected only a Node runtime check'
     cmp -- "$root/original-app" app.js
+    cmp -- "$root/original-site" "$available/$site"
     check_site "$site" 3001
+
+    : > "$root/calls"
+    local original_app
+    original_app=$(cat -- app.js)
+    printf '%s\0%s\n\n' "${original_app%%const port*}const" " port${original_app#*const port}" > app.js
+    run_cli 1 install "$retry_input"
+    contains "$root/stderr" 'Cannot verify that the existing app.js serves port 3001'
+    cp -- "$root/original-app" app.js
+    [[ ! -s $root/calls ]] || fail 'App rejection invoked an external operation'
+
+    touch "$root/broken-node"
+    run_cli 1 install "$retry_input"
+    contains "$root/stderr" 'Node.js is unavailable or unusable after setup'
+    nginx_calls ''
+    rm -- "$root/broken-node"
+
+    rm -- "$root/bin/node"
+    ln -s "$repo/tests/fake-command.sh" "$root/bin/fnm"
+    touch "$root/fail-fnm"
+    run_cli 1 install "$retry_input"
+    contains "$root/stderr" 'Failed to install Node.js LTS'
+    run_cli 1 install "$retry_input"
+    contains "$root/stderr" 'Node.js is unavailable or unusable after setup'
+    nginx_calls ''
+    ln -s "$repo/tests/fake-command.sh" "$root/bin/node"
+    : > "$root/calls"
+
+    sed -i "s/server_name $site www.$site;/server_name $site\n www.$site extra.example.test;/" "$available/$site"
+    run_cli 1 install "$retry_input"
+    contains "$root/stderr" 'differs from its install state'
+    cp -- "$root/original-site" "$available/$site"
+    rm -- "$root/nginx/.wdt/$site"
+    run_cli 1 install "$retry_input"
+    contains "$root/stderr" 'cannot reinstall sites created by older versions'
+    [[ ! -s $root/calls ]] || fail 'Rejection invoked an external operation'
+    cmp -- "$root/original-site" "$available/$site"
     no_staging
+}
+
+custom_app_install_and_retry() {
+    printf '%s\n' 'import express from "express"' 'express().listen(3000, "127.0.0.1")' > app.js
+    cp -- app.js "$root/original-app"
+    run_cli 1 install "$http_input"$'n\n'
+    contains "$root/stderr" 'Existing app port confirmation declined'
+    [[ ! -s $root/calls ]] || fail 'Declined app triggered provisioning'
+    absent "$available/$site"
+
+    run_cli 0 install "$http_input"$'y\n'
+    contains "$root/calls" 'node --check app.js'
+    absent package.json
+    absent node_modules
+    cmp "$root/original-app" app.js
+    check_site "$site" 3000
+
+    : > "$root/calls"
+    run_cli 0 install "$http_input"
+    [[ $(cat -- "$root/calls") == 'node -e ' ]] || fail 'Expected only a Node runtime check'
+    : > "$root/calls"
+    sed -i 's/3000/3001/' app.js
+    run_cli 1 install "$http_input"
+    contains "$root/stderr" 'The confirmed app.js has changed'
+    [[ ! -s $root/calls ]] || fail 'App rejection invoked an external operation'
+    check_site "$site" 3000
 }
 
 install_rollback() {
@@ -201,18 +283,53 @@ install_rollback() {
     [[ $(cat -- "$root/observed/nginx.link") == "$available/$site" ]]
     no_staging
 
+    : > "$root/calls"
+    run_cli 1 install "$site"$'\n3001\nn'
+    contains "$root/stderr" 'Cannot verify that the existing app.js serves port 3001'
+    [[ ! -s $root/calls ]] || fail 'Rejected port after rollback invoked an external operation'
+    absent "$available/$site"
+    absent "$enabled/$site"
+
+    touch "$root/fail-mv"
+    run_cli 1 install "$http_input"
+    contains "$root/stderr" 'Cannot record install state'
+    absent "$available/$site"
+    absent "$enabled/$site"
+    absent "$root/nginx/.wdt/$site"
+    nginx_calls $'sudo nginx -t\nsudo systemctl reload nginx\nsudo nginx -t\nsudo systemctl reload nginx'
+
     run_cli 0 install "$http_input"
     check_site "$site" 3000
-    printf '\n# Local site configuration\n' >> "$available/$site"
     cp -- "$available/$site" "$root/original-site"
 
+    # Simulate interruption after the site was published but before activation completed.
+    mv -- "$root/nginx/.wdt/$site" "$root/nginx/.wdt/.$site"
+    : > "$root/calls"
+    run_cli 0 install "$http_input"
+    nginx_calls $'sudo nginx -t\nsudo systemctl reload nginx'
+    absent "$root/nginx/.wdt/.$site"
+    cmp "$root/original-site" "$available/$site"
+
+    rm -- "$enabled/$site"
     : > "$root/calls"
     touch "$root/fail-systemctl"
     run_cli 1 install "$http_input"
     contains "$root/stderr" "Failed to reload Nginx for $site"
     contains "$root/stderr" "Restored the previous Nginx site files for $site."
     nginx_calls $'sudo nginx -t\nsudo systemctl reload nginx\nsudo nginx -t\nsudo systemctl reload nginx'
-    check_restored_service_state "$available/$site"
+    cmp "$root/original-site" "$available/$site"
+    cmp "$root/original-site" "$root/observed/systemctl.site"
+    absent "$root/observed/systemctl.link"
+    absent "$enabled/$site"
+    no_staging
+
+    # An interruption can leave the link in place along with the activation record.
+    [[ -f $root/nginx/.wdt/.$site && -f $root/nginx/.wdt/$site ]]
+    ln -s -- "$available/$site" "$enabled/$site"
+    : > "$root/calls"
+    run_cli 0 install "$http_input"
+    nginx_calls $'sudo nginx -t\nsudo systemctl reload nginx'
+    absent "$root/nginx/.wdt/.$site"
     cmp "$root/original-site" "$available/$site"
     check_site "$site" 3000
     no_staging
@@ -244,10 +361,34 @@ uninstall_rollback_and_retry() {
         no_staging
     done
 
+    touch "$root/fail-rm"
+    run_cli 1 uninstall "$site"$'\ny'
+    contains "$root/stderr" 'Cannot remove install state'
+    absent "$available/$site"
+    absent "$enabled/$site"
+    [[ -f $root/nginx/.wdt/$site ]]
+
+    # A foreign file at the old path cannot reserve its stale upstream port.
+    printf 'server { listen 5000; }\n' > "$available/$site"
+    run_cli 0 install "$other_site"$'\n3000\nn'
+    check_site "$other_site" 3000
+    rm -- "$available/$site"
+
+    # Missing paths could also mean the previous process died before reload.
+    : > "$root/calls"
+    touch "$root/fail-nginx"
+    run_cli 1 uninstall "$site"$'\ny'
+    contains "$root/stderr" 'Nginx configuration test failed'
+    [[ -f $root/nginx/.wdt/$site ]]
+    nginx_calls 'sudo nginx -t'
+
+    : > "$root/calls"
     run_cli 0 uninstall "$site"$'\ny'
     contains "$root/stdout" "Removed the Nginx site for $site."
     absent "$available/$site"
     absent "$enabled/$site"
+    absent "$root/nginx/.wdt/$site"
+    nginx_calls $'sudo nginx -t\nsudo systemctl reload nginx'
     no_staging
 }
 
@@ -263,9 +404,40 @@ shared_renewal() {
     absent "$root/certificates/$site"
     cmp <(printf '15 2 * * * /usr/bin/backup\n') "$root/crontab"
 
+    cp -- "$available/$site" "$root/original-site"
+    : > "$root/calls"
+    printf '\n# Unexpected change while HTTPS is pending\n' >> "$available/$site"
+    run_cli 1 install "$tls_input"
+    contains "$root/stderr" 'differs from its install state'
+    [[ ! -s $root/calls ]] || fail 'Uncertain HTTPS retry invoked an external operation'
+    cp -- "$root/original-site" "$available/$site"
+    touch "$root/fail-mv"
+    run_cli 1 install "$tls_input"
+    contains "$root/stderr" 'Cannot record install state'
+    cmp "$root/original-site" "$root/observed/certbot.site"
+    nginx_calls ''
+    contains "$available/$site" 'listen 443 ssl; # managed by Certbot'
+    cmp <(printf '15 2 * * * /usr/bin/backup\n') "$root/crontab"
+
+    cp -- "$available/$site" "$root/https-site"
+    : > "$root/calls"
     run_cli 0 install "$tls_input"
-    check_site "$site" 3000
+    if grep -Eq '^sudo certbot ' "$root/calls"; then
+        fail 'Retry repeated completed certificate setup'
+    fi
+    nginx_calls ''
+    absent "$root/nginx/.wdt/.$site"
+    cmp "$root/https-site" "$available/$site"
     cmp "$root/expected-crontab" "$root/crontab"
+
+    : > "$root/calls"
+    run_cli 0 install "${tls_input%?}n"
+    run_cli 1 install "$http_input"
+    contains "$root/stderr" 'HTTPS request differs'
+    run_cli 1 install "$site"$'\n443\nyowner@example.test\nn'
+    contains "$root/stderr" 'Port 443 is reserved for Nginx'
+    [[ $(cat -- "$root/calls") == 'node -e ' ]] || fail 'Expected only a Node runtime check'
+    cmp "$root/https-site" "$available/$site"
 
     mkdir -- "$root/other-project"
     cd -- "$root/other-project"
@@ -280,7 +452,9 @@ shared_renewal() {
     run_cli 0 u "$site"$'\ny'
     absent "$available/$site"
     absent "$enabled/$site"
+    absent "$root/nginx/.wdt/$site"
     check_site "$other_site" 3001
+    [[ -f $root/nginx/.wdt/$other_site ]]
     cmp "$root/other-site" "$available/$other_site"
     cmp "$root/expected-crontab" "$root/crontab"
     cmp <(printf '%s\n' "$site" "www.$site") "$root/certificates/$site"
@@ -291,18 +465,19 @@ shared_renewal() {
 }
 
 run_case() (
-    root="$suite/$1"
+    local case_name=$1
+    root="$suite/$case_name"
     available="$root/nginx/sites-available"
     enabled="$root/nginx/sites-enabled"
     mkdir -p -- "$available" "$enabled" "$root"/{bin,certbot-plugin,certificates,home,observed,project,tmp}
     touch "$root"/{calls,stdout,stderr}
-    trap 'printf "\n%s failed at line %s\n" "$1" "$LINENO" >&2
+    trap 'printf "\n%s failed at line %s\n" "$case_name" "$LINENO" >&2
           cat -- "$root/stdout" "$root/stderr" "$root/calls" >&2
           if [[ -f $root/unexpected ]]; then cat -- "$root/unexpected" >&2; fi' ERR
     local name
     # The CLI inherits only these commands. Unknown external commands cannot
     # fall back to the host PATH, and fake sudo never elevates privileges.
-    for name in awk bash cat flock grep head mkdir mktemp readlink realpath rm stat; do
+    for name in awk bash cat cmp flock grep head mkdir mktemp readlink realpath rm sha256sum stat; do
         [[ -x /usr/bin/$name ]] || fail "Missing test prerequisite /usr/bin/$name"
         ln -s "/usr/bin/$name" "$root/bin/$name"
     done
@@ -311,8 +486,8 @@ run_case() (
     done
     cd -- "$root/project"
     shopt -s nullglob dotglob
-    "$1"
-    printf 'PASS: %s\n' "$1"
+    "$case_name"
+    printf 'PASS: %s\n' "$case_name"
 )
 
 run_case validation
@@ -320,6 +495,7 @@ run_case cancellation_and_eof
 run_case foreign_sites
 run_case failed_commands_and_retry
 run_case port_conflict_and_retry
+run_case custom_app_install_and_retry
 run_case install_rollback
 run_case uninstall_rollback_and_retry
 run_case shared_renewal
