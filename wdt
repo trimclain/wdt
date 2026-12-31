@@ -221,19 +221,6 @@ install_nodejs() {
 }
 
 #######################################
-# Install the latest PM2 globally if the command is unavailable.
-# Outputs:
-#   Writes status messages to stdout.
-#######################################
-install_pm2() {
-    already_installed "pm2" "PM2 process manager is already installed" && return 0
-
-    echo_inline "pm2" "Installing PM2, a process manager for node.js..."
-    npm install --global pm2@latest &> /dev/null
-    confirm "Done"
-}
-
-#######################################
 # Initialize package.json if needed and install Express in the project.
 # Outputs:
 #   Writes installation progress to stdout and errors to stderr.
@@ -488,6 +475,38 @@ restore_nginx_path() {
 }
 
 #######################################
+# Check whether a new app can listen on the same address Nginx uses.
+# Globals:
+#   PORT is the validated local upstream port. ENABLE_SSL selects HTTPS.
+# Outputs:
+#   Writes a diagnostic to stderr and exits if the port cannot be used.
+#######################################
+check_upstream_port() {
+    if [[ $PORT == 80 || ($PORT == 443 && $ENABLE_SSL == true) ]]; then
+        error "Port $PORT is reserved for Nginx. Choose another port."
+    fi
+
+    local status=0
+    node - "$PORT" << 'JS' || status=$?
+const server = require("net").createServer();
+server.once("error", (error) => {
+    if (error.code === "EADDRINUSE") {
+        process.exitCode = 3;
+    } else {
+        console.error(error.message);
+        process.exitCode = 1;
+    }
+});
+server.listen(Number(process.argv[2]), "127.0.0.1", () => server.close());
+JS
+    case $status in
+        0) ;;
+        3) error "Port $PORT is already in use on 127.0.0.1. Choose another port." ;;
+        *) error "Cannot use port $PORT on 127.0.0.1." ;;
+    esac
+}
+
+#######################################
 # Apply and validate a site change while the caller holds the Nginx lock.
 # Globals:
 #   NAME is the site domain. NGINX_DIR is the configuration root.
@@ -660,11 +679,17 @@ setup_ssl_with_nginx() {
 }
 
 #######################################
-# Configure HTTP and optionally HTTPS while holding the shared Nginx lock.
+# Prepare the app and configure HTTP and optional HTTPS while holding the lock.
 # Globals:
-#   ENABLE_SSL controls whether HTTPS is configured.
+#   NAME is the site domain. NGINX_DIR is the configuration root. ENABLE_SSL
+#   controls whether HTTPS is configured.
 #######################################
 configure_nginx_site() {
+    if [[ ! -f $NGINX_DIR/sites-available/$NAME ]]; then
+        check_upstream_port
+    fi
+    # TODO: extend to serve non static websites
+    create_appjs
     nginx_create_server_block_files
     if [[ $ENABLE_SSL == true ]]; then
         setup_ssl_with_nginx
@@ -727,10 +752,6 @@ install_domain() {
 
     install_nodejs
     install_expressjs
-    # NOTE: pm2 supports 'pm2 start "npm run start"', so I only need app.js for static apps
-    # TODO: extend to serve non static websites
-    create_appjs
-
     install_nginx
     with_nginx_lock configure_nginx_site || exit 1
     if [[ $ENABLE_SSL == true && $SSL_CRONJOB == true ]]; then
@@ -739,7 +760,7 @@ install_domain() {
     fi
 
     confirm "The setup for $NAME is complete."
-    confirm "Put all your static files in folder \"public\" and use \"pm2 start app.js\" to host your website on localhost:$PORT."
+    confirm "To serve your site, put your static files in \"public/\" and run \"node app.js\" from this directory."
 }
 
 #######################################
