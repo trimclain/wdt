@@ -164,7 +164,7 @@ COMMANDS:
   -h, --help, help          display this help menu
   -v, --version, version    print current version of wdt
   i, install                install the domain
-  u, uninstall              uninstall the domain
+  u, uninstall              uninstall the domain and retain TLS certificates
 EOF
 }
 
@@ -792,35 +792,16 @@ install_domain() {
 }
 
 #######################################
-# Remove the managed Nginx site and delete its certificate if found.
+# Remove the managed Nginx site and retain TLS certificates.
 # Globals:
 #   NAME is the domain to uninstall.
 # Outputs:
 #   Writes completed steps to stdout and errors to stderr.
 #######################################
 uninstall_domain() {
-    # wdt_pprint "Uninstalling domain $NAME..."
-
-    # nginx
     require_sudo_for "removing the Nginx site for $NAME"
     change_nginx_site uninstall || exit 1
-    confirm "Removed the Nginx site for $NAME."
-
-    # ssl certificate
-    if command -v certbot > /dev/null; then
-        local certificates
-        if ! certificates=$(sudo certbot certificates); then
-            [[ -z $certificates ]] || printf '%s\n' "$certificates" >&2
-            error "Cannot list Certbot certificates to check for $NAME."
-        fi
-        if [[ $certificates == *"$NAME"* ]]; then
-            pprint "certbot" "Deleting the SSL certificate for $NAME..."
-            sudo certbot delete --cert-name "$NAME" || error "Certbot failed to delete the certificate for $NAME."
-            confirm "Deleted the certificate for $NAME."
-        fi
-    fi
-
-    confirm "The setup for $NAME was successfully deleted."
+    confirm "Removed the Nginx site for $NAME. TLS certificates were retained."
 }
 
 #######################################

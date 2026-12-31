@@ -31,6 +31,26 @@ This part is required to setup the connection between your domain and your linux
    NOTE: You can get the ip of your server with `curl ifconfig.me`
 4. Do the same for host "www"
 
+### Uninstalling a domain
+
+Run `wdt uninstall`, enter the domain name, and confirm removal. WDT removes
+the managed Nginx site, validates the configuration, and reloads Nginx. It keeps
+TLS certificates and their renewal configuration.
+
+If you intend to clean up a Certbot certificate afterward, record the
+`ssl_certificate` and `ssl_certificate_key` paths from the site configuration
+before uninstalling. After uninstall succeeds, run `sudo certbot certificates`
+and match those paths to the listing. Copy the exact `Certificate Name`,
+including any suffix such as `-0001`. Several entries can cover the same domain.
+
+Check the remaining Nginx configuration (including disabled sites you still
+intend to use) and other services for references to the certificate or key.
+Review the listed domains for any site that still depends on the certificate.
+Keep the certificate if it is shared, still in use, or you cannot confirm its
+identity or ownership. Once you have confirmed it is safe to remove, run
+`sudo certbot delete --cert-name 'exact-certificate-name'` with the name you
+copied. [Certbot's safe deletion guide](https://eff-certbot.readthedocs.io/en/stable/using.html#safely-deleting-certificates)
+
 ## Demo
 NOTE: This demo is outdated!  
 Here's a demo showing full deployment of one of my projects. This was done after the configuration [above](https://github.com/trimclain/wdt#setting-up-your-domain).
