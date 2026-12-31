@@ -15,6 +15,8 @@ If prompted, run the printed PATH command and add it to your shell startup file.
 
 ## Deploy
 
+Make TCP port 80 reachable from the internet. For HTTPS, also open port 443.
+
 1. In your DNS provider's dashboard, add two **A records**. Set the **Name** (or
    **Host**) to `@` for the main domain and `www` for its subdomain. Set both
    values to your server's public IPv4 address. Wait for both names to resolve
@@ -26,6 +28,14 @@ If prompted, run the printed PATH command and add it to your shell startup file.
    and rerun `wdt install` from the same directory.
 3. Put your site's files, including `index.html`, in `public/` and start the app
    with `node app.js`. Nginx forwards requests from your domain to the local port.
+
+## Troubleshooting
+
+- **502 Bad Gateway** — Check that the app is running on the port you gave WDT.
+- **Nginx setup failed** — Read the error WDT printed. Use `sudo nginx -t` to
+  check the current configuration.
+- **Certificate request failed** — Check that both names resolve to your
+  server and that port 80 is reachable from the internet.
 
 ## Remove
 
