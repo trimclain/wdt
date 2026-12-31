@@ -20,22 +20,67 @@ readonly CYAN='\033[0;36m'
 readonly MAGENTA='\033[0;35m'
 readonly RESET='\033[0m'
 
+#######################################
+# Print a colored status message.
+# Globals:
+#   CYAN, RESET
+# Arguments:
+#   $1 is the component label. $2 is the message.
+# Outputs:
+#   Writes the labeled message to stdout.
+#######################################
 pprint() {
     printf "${CYAN}[%b]:${RESET} %b\n" "$1" "$2"
 }
 
+#######################################
+# Print a status message with the WDT label.
+# Globals:
+#   MAGENTA, RESET
+# Arguments:
+#   $1 is the message.
+# Outputs:
+#   Writes the labeled message to stdout.
+#######################################
 wdt_pprint() {
     printf "${MAGENTA}[wdt]:${RESET} %b\n" "$1"
 }
 
+#######################################
+# Print a labeled status message without a trailing newline.
+# Globals:
+#   CYAN, RESET
+# Arguments:
+#   $1 is the component label. $2 is the message.
+# Outputs:
+#   Writes the labeled message to stdout.
+#######################################
 echo_inline() {
     echo -en "${CYAN}[$1]:${RESET} $2 "
 }
 
+#######################################
+# Print a green confirmation message.
+# Globals:
+#   GREEN, RESET
+# Arguments:
+#   $1 is the confirmation.
+# Outputs:
+#   Writes the confirmation to stdout.
+#######################################
 confirm() {
     printf "${GREEN}%b${RESET}\n" "$1"
 }
 
+#######################################
+# Report a fatal error and exit with status 1.
+# Globals:
+#   RED, RESET
+# Arguments:
+#   $1 is the error message.
+# Outputs:
+#   Writes the error to stderr.
+#######################################
 error() {
     printf "${RED}ERROR:$RESET %s\n" "$1" >&2
     exit 1
@@ -44,12 +89,28 @@ error() {
 # Don't run this script as root
 [ "$EUID" -ne 0 ] || error "Running as root is not supported."
 
+#######################################
+# Exit with an error if a required value is empty.
+# Arguments:
+#   $1 is the value to check. $2 is the error message.
+# Outputs:
+#   Writes the error to stderr if the value is empty.
+#######################################
 assert_non_empty() {
     if [ -z "$1" ]; then
         error "$2"
     fi
 }
 
+#######################################
+# Check whether a command is available.
+# Arguments:
+#   $1 is the command. $2 is the status message.
+# Outputs:
+#   Writes the status message to stdout when the command is available.
+# Returns:
+#   0 if the command is available, 1 otherwise.
+#######################################
 already_installed() {
     if command -v "$1" > /dev/null; then
         pprint "$1" "$2"
@@ -60,6 +121,15 @@ already_installed() {
 }
 
 SUDO_PROMPTED='false'
+#######################################
+# Obtain sudo authorization or exit with an error.
+# Globals:
+#   SUDO_PROMPTED tracks whether WDT already announced a sudo prompt.
+# Arguments:
+#   $1 describes the operation requiring sudo.
+# Outputs:
+#   Writes the first prompt notice to stdout and errors to stderr.
+#######################################
 require_sudo_for() {
     # Check if the user will be prompted for sudo credentials
     if ! sudo -n true &> /dev/null; then
@@ -73,6 +143,14 @@ require_sudo_for() {
     fi
 }
 
+#######################################
+# Install an apt package or exit with an error.
+# Arguments:
+#   $1 is the package name. $2 is an optional status label that defaults to the
+#   package name.
+# Outputs:
+#   Writes progress to stdout and leaves apt-get diagnostics visible.
+#######################################
 apt_install() {
     local package=$1
     require_sudo_for "installing $package"
@@ -81,6 +159,9 @@ apt_install() {
     confirm "Installed $package."
 }
 
+#######################################
+# Print CLI usage and commands to stdout.
+#######################################
 display_help() {
     cat << EOF
 Usage:
@@ -94,12 +175,22 @@ COMMANDS:
 EOF
 }
 
+#######################################
+# Print the WDT version to stdout.
+# Globals:
+#   VERSION
+#######################################
 display_wdt_version() {
     echo "wdt $VERSION"
 }
 
 #######################################
-# Install Fast Node Manager
+# Bootstrap fnm when neither Node.js nor an initialized fnm is available. After
+# bootstrapping, exit with status 1 and ask the user to load fnm and rerun WDT.
+# Globals:
+#   FNM_DIR is set when the shell has initialized fnm.
+# Outputs:
+#   Writes bootstrap progress to stdout and restart instructions to stderr.
 #######################################
 install_fnm() {
     if command -v node > /dev/null; then
@@ -124,11 +215,9 @@ install_fnm() {
 }
 
 #######################################
-# Install NodeJS LTS
-# Installation is separated into two steps:
-# 1. install_fnm() installs fnm (node version manager)
-# 2. install_nodejs() installs the latest LTS version of nodejs
-# User has to source the shell config to proceed with step 2.
+# Install the Node.js LTS release through fnm if Node.js is unavailable.
+# Outputs:
+#   Writes installation progress to stdout and errors to stderr.
 #######################################
 install_nodejs() {
     already_installed "node" "NodeJS is already installed" && return 0
@@ -139,7 +228,9 @@ install_nodejs() {
 }
 
 #######################################
-# Install PM2 process manager
+# Install the latest PM2 globally if the command is unavailable.
+# Outputs:
+#   Writes status messages to stdout.
 #######################################
 install_pm2() {
     already_installed "pm2" "PM2 process manager is already installed" && return 0
@@ -150,7 +241,9 @@ install_pm2() {
 }
 
 #######################################
-# Install ExpressJS for current project
+# Initialize package.json if needed and install Express in the project.
+# Outputs:
+#   Writes installation progress to stdout and errors to stderr.
 #######################################
 install_expressjs() {
     if [ -f ./package.json ] && [ -d ./node_modules/express ]; then
@@ -167,9 +260,12 @@ install_expressjs() {
 }
 
 #######################################
-# Create app.js to serve the directory "public" to localhost:port
+# Create app.js to serve the public directory if the file is absent.
 # Globals:
-#   PORT
+#   PORT is the generated app's port. PWD is the project directory shown in
+#   write errors.
+# Outputs:
+#   Writes progress to stdout and errors to stderr.
 #######################################
 create_appjs() {
     if [ -f ./app.js ]; then
@@ -203,7 +299,9 @@ app.listen(port, () => {
 }
 
 #######################################
-# Install Uncomplicated Firewall
+# Install Uncomplicated Firewall if the command is unavailable.
+# Outputs:
+#   Writes status messages to stdout.
 #######################################
 install_ufw() {
     already_installed "ufw" "Uncomplicated Firewall is already installed" && return 0
@@ -215,7 +313,11 @@ install_ufw() {
 }
 
 #######################################
-# Configure Uncomplicated Firewall
+# Configure UFW to allow SSH, HTTP, and HTTPS if the locale check passes.
+# Outputs:
+#   Writes progress or a locale warning to stdout.
+# Returns:
+#   1 when the locale check skips configuration.
 #######################################
 configure_ufw() {
     if [[ ! $(locale | grep LANG | cut -d= -f2 | cut -d_ -f1) == *"en"* ]] ||
@@ -243,7 +345,9 @@ configure_ufw() {
 }
 
 #######################################
-# Install Nginx
+# Install Nginx if the command is unavailable.
+# Outputs:
+#   Writes installation progress to stdout and errors to stderr.
 #######################################
 install_nginx() {
     already_installed "nginx" "Nginx is already installed" && return 0
@@ -253,8 +357,17 @@ install_nginx() {
 
 readonly NGINX_DIR=/etc/nginx
 
-# Scan literal server_name arguments, including quoted names and multiline
-# directives. Comments and arguments of other directives are ignored.
+#######################################
+# Scan literal server_name arguments for the domain or its www alias. Recognize
+# quoted names and multiline directives and ignore other directives.
+# Globals:
+#   NAME is the domain to check.
+# Arguments:
+#   $1 is the path to an Nginx configuration file.
+# Returns:
+#   0 if no duplicate is found, 10 for a duplicate, and another nonzero status
+#   if the file cannot be scanned.
+#######################################
 nginx_has_duplicate_name() {
     LC_ALL=C awk -v domain="$NAME" '
         function finish_token(    name) {
@@ -307,6 +420,15 @@ nginx_has_duplicate_name() {
     ' < "$1"
 }
 
+#######################################
+# Validate ownership and detect conflicts before changing an Nginx site.
+# Globals:
+#   NAME is the domain. NGINX_DIR is the configuration root.
+# Arguments:
+#   $1 is install or uninstall. Uninstall requires an existing managed site.
+# Outputs:
+#   Writes a diagnostic to stderr and exits on a failed check.
+#######################################
 check_nginx_site() {
     local action=$1
     local available="$NGINX_DIR/sites-available/$NAME"
@@ -364,10 +486,12 @@ check_nginx_site() {
 }
 
 #######################################
-# Create a Virtual Host Configuration File for given domain
+# Write and enable the managed HTTP proxy site, then reload Nginx.
 # Globals:
-#   NAME
-#   PORT
+#   NAME is the site domain. NGINX_DIR is the configuration root. PORT is the
+#   local upstream port.
+# Outputs:
+#   Writes completed steps to stdout and errors to stderr.
 #######################################
 nginx_create_server_block_files() {
     require_sudo_for "configuring Nginx for $NAME"
@@ -425,6 +549,13 @@ server {
     confirm "Configured Nginx for HTTP on $NAME."
 }
 
+#######################################
+# Reload Nginx or exit with instructions for diagnosing the failure.
+# Globals:
+#   NAME is the domain shown in reload errors.
+# Outputs:
+#   Writes reload progress to stdout and errors to stderr.
+#######################################
 reload_nginx() {
     pprint "nginx" "Reloading Nginx..."
     sudo systemctl reload nginx ||
@@ -433,10 +564,12 @@ reload_nginx() {
 }
 
 #######################################
-# Create Server Block Files for a domain
+# Install Certbot as needed and configure HTTPS for the Nginx site.
 # Globals:
-#   NAME
-#   EMAIL
+#   NAME is the domain to secure along with its www alias. EMAIL is the Certbot
+#   registration email.
+# Outputs:
+#   Writes progress to stdout and leaves Certbot diagnostics visible.
 #######################################
 setup_ssl_with_nginx() {
     # Install certbot with nginx extension
@@ -459,7 +592,17 @@ setup_ssl_with_nginx() {
     confirm "Configured HTTPS for $NAME."
 }
 
-# Scope the cleanup trap to the temporary crontab snapshot.
+#######################################
+# Add or remove the Certbot renewal job using a temporary crontab copy. Run in a
+# subshell to keep the cleanup trap local.
+# Arguments:
+#   $1 is install to add the job or uninstall to remove matching entries. $2 is
+#   an optional crontab user that defaults to the current user.
+# Outputs:
+#   Writes renewal job status to stdout and errors to stderr.
+# Returns:
+#   0 after a successful update or if no change is needed, 1 on error.
+#######################################
 update_certbot_cronjob() (
     local action=$1 current_user cron_user tmpfile diagnostic
     local -a cron_command=(crontab)
@@ -505,13 +648,13 @@ update_certbot_cronjob() (
 )
 
 #######################################
-# Install domain
+# Install project dependencies and configure the requested site.
 # Globals:
-#  NAME
-#  PORT
-#  ENABLE_SSL
-#  EMAIL
-#  SSL_CRONJOB
+#   NAME and PORT identify the site and upstream. ENABLE_SSL, EMAIL, and
+#   SSL_CRONJOB specify the HTTPS and renewal settings.
+# Outputs:
+#   Writes completed steps and app startup instructions to stdout and errors to
+#   stderr.
 #######################################
 install_domain() {
     # wdt_pprint "Installing domain $NAME at port $PORT with ssl: $ENABLE_SSL and email: ${EMAIL:-none}, cron: $SSL_CRONJOB"
@@ -540,9 +683,11 @@ install_domain() {
 }
 
 #######################################
-# Uninstall domain
+# Remove the managed Nginx site and run certificate and renewal cleanup.
 # Globals:
-#   NAME
+#   NAME is the domain to uninstall. NGINX_DIR is the configuration root.
+# Outputs:
+#   Writes completed steps to stdout and errors to stderr.
 #######################################
 uninstall_domain() {
     # wdt_pprint "Uninstalling domain $NAME..."
@@ -590,6 +735,13 @@ uninstall_domain() {
     confirm "The setup for $NAME was successfully deleted."
 }
 
+#######################################
+# Prompt for, validate, and normalize a DNS hostname.
+# Globals:
+#   NAME is set to the normalized domain.
+# Outputs:
+#   Writes the prompt and validation errors to stderr.
+#######################################
 read_domain() {
     local LC_ALL=C
     local label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
@@ -604,6 +756,13 @@ read_domain() {
     fi
 }
 
+#######################################
+# Prompt for and validate a decimal TCP port.
+# Globals:
+#   PORT is set to the port number without leading zeros.
+# Outputs:
+#   Writes the prompt and validation errors to stderr.
+#######################################
 read_port() {
     local LC_ALL=C
 
@@ -620,6 +779,14 @@ read_port() {
     fi
 }
 
+#######################################
+# Read and validate the install options before provisioning the site.
+# Globals:
+#   NAME and PORT are set from the site and upstream prompts. ENABLE_SSL, EMAIL,
+#   and SSL_CRONJOB are set as needed from the HTTPS prompts.
+# Outputs:
+#   Writes prompts and errors to stderr and setup progress to stdout.
+#######################################
 run_install() {
     read_domain
     read_port
@@ -655,6 +822,15 @@ run_install() {
     install_domain
 }
 
+#######################################
+# Confirm and remove the requested managed site.
+# Globals:
+#   NAME is set to the domain requested for removal.
+# Outputs:
+#   Writes prompts and errors to stderr and removal progress to stdout.
+# Returns:
+#   1 if removal is declined.
+#######################################
 run_uninstall() {
     read_domain
 
@@ -672,6 +848,13 @@ run_uninstall() {
     uninstall_domain
 }
 
+#######################################
+# Dispatch the requested CLI command or show the usage text.
+# Arguments:
+#   $1 is an optional command, alias, or flag.
+# Outputs:
+#   Writes help, version, or progress output to stdout and errors to stderr.
+#######################################
 main() {
     case $1 in
         -v | --version | version)
