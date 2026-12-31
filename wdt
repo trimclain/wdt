@@ -292,52 +292,6 @@ app.listen(port, () => {
 }
 
 #######################################
-# Install Uncomplicated Firewall if the command is unavailable.
-# Outputs:
-#   Writes status messages to stdout.
-#######################################
-install_ufw() {
-    already_installed "ufw" "Uncomplicated Firewall is already installed" && return 0
-
-    require_sudo_for "ufw"
-    echo_inline "ufw" "Installing UFW, a firewall for Linux..."
-    sudo apt-get install -y ufw &> /dev/null
-    confirm "Done"
-}
-
-#######################################
-# Configure UFW to allow SSH, HTTP, and HTTPS if the locale check passes.
-# Outputs:
-#   Writes progress or a locale warning to stdout.
-# Returns:
-#   1 when the locale check skips configuration.
-#######################################
-configure_ufw() {
-    if [[ ! $(locale | grep LANG | cut -d= -f2 | cut -d_ -f1) == *"en"* ]] ||
-        [[ ! $(locale | grep LANG | cut -d= -f2 | cut -d_ -f1) == *"C"* ]]; then
-        # NOTE: I can't tell if ufw is active or not, e.g. german locale will have status "Inaktiv"
-        pprint "ufw" "UFW is not in English. Skipping firewall configuration. Consider configuring it manually later."
-        return 1
-    fi
-
-    require_sudo_for "ufw"
-    if sudo ufw status | grep -q "Status: active"; then
-        echo_inline "ufw" "Enabling ufw and allowing ssh (22), http (80) and https (443)..."
-        sudo ufw --force enable > /dev/null
-        sudo ufw allow ssh > /dev/null
-        sudo ufw allow http > /dev/null
-        sudo ufw allow https > /dev/null
-        confirm "Done"
-    else
-        echo_inline "ufw" "Firewall is enabled. Allowing ssh (22), http (80) and https (443)..."
-        sudo ufw allow ssh > /dev/null
-        sudo ufw allow http > /dev/null
-        sudo ufw allow https > /dev/null
-        confirm "Done"
-    fi
-}
-
-#######################################
 # Install Nginx if the command is unavailable.
 # Outputs:
 #   Writes installation progress to stdout and errors to stderr.
@@ -776,9 +730,6 @@ install_domain() {
     # NOTE: pm2 supports 'pm2 start "npm run start"', so I only need app.js for static apps
     # TODO: extend to serve non static websites
     create_appjs
-
-    # install_ufw
-    # configure_ufw
 
     install_nginx
     with_nginx_lock configure_nginx_site || exit 1
