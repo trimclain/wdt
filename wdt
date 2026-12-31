@@ -718,24 +718,16 @@ configure_nginx_site() {
 }
 
 #######################################
-# Add or remove the Certbot renewal job using a temporary crontab copy. Run in a
-# subshell to keep the cleanup trap local.
-# Arguments:
-#   $1 is install to add the job or uninstall to remove matching entries. $2 is
-#   an optional crontab user that defaults to the current user.
+# Add the Certbot renewal job to the current user's crontab if absent. Run in a
+# subshell to keep the temporary file cleanup trap local.
 # Outputs:
 #   Writes renewal job status to stdout and errors to stderr.
 # Returns:
 #   0 after a successful update or if no change is needed, 1 on error.
 #######################################
-update_certbot_cronjob() (
-    local action=$1 current_user cron_user tmpfile diagnostic
-    local -a cron_command=(crontab)
-    current_user=$(whoami) || error "Cannot determine the current crontab user."
-    cron_user=${2:-$current_user}
-    if [[ $cron_user != "$current_user" ]]; then
-        cron_command+=(-u "$cron_user")
-    fi
+install_certbot_cronjob() (
+    local cron_user tmpfile diagnostic
+    cron_user=$(whoami) || error "Cannot determine the current crontab user."
 
     tmpfile=$(mktemp) || error "Cannot create a temporary file for $cron_user's crontab."
     trap 'rm -f -- "$tmpfile"' EXIT
@@ -743,7 +735,7 @@ update_certbot_cronjob() (
     # Debian cron reports a missing crontab on stderr and exits with status 1.
     # Keep stderr out of the snapshot and only accept that specific failure.
     local status=0
-    diagnostic=$(LC_ALL=C "${cron_command[@]}" -l 2>&1 > "$tmpfile") || status=$?
+    diagnostic=$(LC_ALL=C crontab -l 2>&1 > "$tmpfile") || status=$?
     if ((status != 0)) && [[ $status != 1 || $diagnostic != "no crontab for $cron_user" || -s $tmpfile ]]; then
         [[ -z $diagnostic ]] || printf '%s\n' "$diagnostic" >&2
         error "Cannot list the crontab for $cron_user."
@@ -754,17 +746,12 @@ update_certbot_cronjob() (
     status=0
     grep -F "certbot renew --quiet" "$tmpfile" > /dev/null || status=$?
     ((status <= 1)) || error "Cannot check the temporary crontab for $cron_user."
-    if [[ $action == install && $status == 1 ]]; then
+    if ((status == 1)); then
         printf '%s\n' "0 5 * * * /usr/bin/certbot renew --quiet" >> "$tmpfile" ||
             error "Cannot add the Certbot renewal job to the temporary crontab."
-        "${cron_command[@]}" "$tmpfile" || error "Cannot install the Certbot renewal job for $cron_user."
+        crontab "$tmpfile" || error "Cannot install the Certbot renewal job for $cron_user."
         confirm "Installed the Certbot renewal job for $cron_user."
-    elif [[ $action == uninstall && $status == 0 ]]; then
-        sed -i "/certbot renew --quiet/d" "$tmpfile" ||
-            error "Cannot remove the Certbot renewal job from the temporary crontab."
-        "${cron_command[@]}" "$tmpfile" || error "Cannot remove the Certbot renewal job for $cron_user."
-        confirm "Removed the Certbot renewal job for $cron_user."
-    elif [[ $action == install ]]; then
+    else
         pprint "crontab" "The Certbot renewal job already exists for $cron_user."
     fi
 
@@ -797,7 +784,7 @@ install_domain() {
     with_nginx_lock configure_nginx_site || exit 1
     if [[ $ENABLE_SSL == true && $SSL_CRONJOB == true ]]; then
         command -v crontab > /dev/null || apt_install cron crontab
-        update_certbot_cronjob install || exit 1
+        install_certbot_cronjob || exit 1
     fi
 
     confirm "The setup for $NAME is complete."
@@ -805,7 +792,7 @@ install_domain() {
 }
 
 #######################################
-# Remove the managed Nginx site and run certificate and renewal cleanup.
+# Remove the managed Nginx site and delete its certificate if found.
 # Globals:
 #   NAME is the domain to uninstall.
 # Outputs:
@@ -830,18 +817,6 @@ uninstall_domain() {
             pprint "certbot" "Deleting the SSL certificate for $NAME..."
             sudo certbot delete --cert-name "$NAME" || error "Certbot failed to delete the certificate for $NAME."
             confirm "Deleted the certificate for $NAME."
-        fi
-    fi
-
-    # cron job
-    # TODO: fix the case when there are other domains who need this job
-    local cron_spool=/var/spool/cron/crontabs
-    if [[ -d $cron_spool && -x $cron_spool ]]; then
-        local login_user
-        login_user=$(logname) ||
-            error "Cannot determine the login user for Certbot renewal cleanup. Check the crontab manually."
-        if [[ -f $cron_spool/$login_user ]]; then
-            update_certbot_cronjob uninstall "$login_user" || exit 1
         fi
     fi
 
